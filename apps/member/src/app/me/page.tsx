@@ -450,13 +450,13 @@ export default function MePage() {
                     required
                   />
                 </FormField>
-                <FormField label="手機" hint="完整手機或後 6 碼（商城下單必填）">
+                <FormField label="手機" hint="09 開頭 10 碼（商城下單必填）">
                   <input
                     type="tel"
                     inputMode="numeric"
                     value={form.phone}
                     onChange={(e) => setForm({ ...form, phone: e.target.value })}
-                    placeholder="0912345678 或 345678"
+                    placeholder="0912345678"
                     className="w-full bg-transparent text-right font-mono text-[17px] text-[var(--foreground)] outline-none placeholder:text-[var(--tertiary-label)]"
                   />
                 </FormField>

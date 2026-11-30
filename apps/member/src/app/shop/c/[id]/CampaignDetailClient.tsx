@@ -361,9 +361,9 @@ export default function CampaignDetailClient({ salesChannel }: { salesChannel?: 
           return;
         }
       }
-      // 沒填手機（至少後 6 碼）不能下單：帶去會員中心直接開編輯
+      // 沒填完整手機不能下單：帶去會員中心直接開編輯
       if ((e as { code?: unknown })?.code === "phone_required") {
-        if (confirm("下單前請先填寫手機（或手機後 6 碼），店家取貨時用它認人。\n\n現在去填寫？")) {
+        if (confirm("下單前請先填寫完整手機號碼（09 開頭 10 碼），店家取貨時用它認人。\n\n現在去填寫？")) {
           router.push("/me?edit=phone");
         }
         return;
