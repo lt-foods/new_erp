@@ -380,8 +380,8 @@ async function updateMe(sb: any, tenantId: string, memberId: number, p: any) {
   if (p.phone !== undefined) {
     const ph = p.phone.trim();
     if (ph) {
-      // 完整手機 09xxxxxxxx，或只填手機後 6 碼（線上既有會員本來就有一批只存 6 碼）
-      if (!/^(09\d{8}|\d{6})$/.test(ph)) return json({ error: "手機格式不對：請填 09 開頭 10 碼，或手機後 6 碼" }, 400);
+      // 一律完整手機 09xxxxxxxx（Alex 2026-11-30：不收後 6 碼）
+      if (!/^09\d{8}$/.test(ph)) return json({ error: "手機格式不對：請輸入完整手機號碼（09 開頭共 10 碼）" }, 400);
       const newHash = await sha256Hex(ph);
       const { data: conflict } = await sb.from("members").select("id").eq("tenant_id", tenantId).eq("phone_hash", newHash).neq("id", memberId).limit(1);
       if (conflict && conflict.length > 0) return json({ error: "此手機號已被其他會員使用" }, 409);
@@ -1503,12 +1503,11 @@ async function trackSpotView(
   });
 }
 
-/** 會員有沒有填手機（至少後 6 碼）。`line:` 開頭是自動註冊的佔位值，不算。 */
-function hasPhoneLast6(phone: unknown): boolean {
+/** 會員有沒有填完整手機（09 開頭 10 碼；舊資料帶 - 或空白也算）。只存後 6 碼的不算。 */
+function hasFullPhone(phone: unknown): boolean {
   const ph = typeof phone === "string" ? phone.trim() : "";
   if (!ph || ph.startsWith("line:")) return false;
-  // 舊資料格式不一（帶 - 或空白），只要數字有 6 碼以上就算填了
-  return ph.replace(/\D/g, "").length >= 6;
+  return /^09\d{8}$/.test(ph.replace(/\D/g, ""));
 }
 
 async function placeMemberOrder(
@@ -1555,11 +1554,10 @@ async function placeMemberOrder(
     }, 404);
   }
 
-  // 沒填手機（至少後 6 碼）不能在商城下單：店員取貨 / 對帳靠手機後 6 碼認人。
-  // members.phone 線上有完整 09xxxxxxxx 與只存後 6 碼兩種，兩種都算有填。
-  if (!hasPhoneLast6(member.phone)) {
+  // 沒填完整手機不能在商城下單（只存後 6 碼的舊資料也要補成完整號碼）。
+  if (!hasFullPhone(member.phone)) {
     return json({
-      error: "請先到「會員中心」填寫手機（或手機後 6 碼）再下單",
+      error: "請先到「會員中心」填寫完整手機號碼再下單",
       code: "phone_required",
     }, 403);
   }
