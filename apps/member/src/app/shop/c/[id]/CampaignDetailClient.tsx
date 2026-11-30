@@ -361,6 +361,13 @@ export default function CampaignDetailClient({ salesChannel }: { salesChannel?: 
           return;
         }
       }
+      // 沒填手機（至少後 6 碼）不能下單：帶去會員中心直接開編輯
+      if ((e as { code?: unknown })?.code === "phone_required") {
+        if (confirm("下單前請先填寫手機（或手機後 6 碼），店家取貨時用它認人。\n\n現在去填寫？")) {
+          router.push("/me?edit=phone");
+        }
+        return;
+      }
       const message = e instanceof Error ? e.message : String(e);
       const soldOut = message.includes("sold out");
       // 店家在後台把會員設為停權（members.status='blocked'），RPC 回 'member blocked'。
