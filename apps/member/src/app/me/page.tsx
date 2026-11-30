@@ -141,6 +141,10 @@ export default function MePage() {
           birthday: meData.birthday ?? "",
           email: meData.email ?? "",
         });
+        // 商城下單被擋（沒填手機）時會帶 ?edit=phone 過來：直接打開編輯
+        if (new URLSearchParams(window.location.search).get("edit") === "phone") {
+          setEditing(true);
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -446,13 +450,13 @@ export default function MePage() {
                     required
                   />
                 </FormField>
-                <FormField label="手機" hint="台灣 09xxxxxxxx">
+                <FormField label="手機" hint="完整手機或後 6 碼（商城下單必填）">
                   <input
                     type="tel"
                     inputMode="numeric"
                     value={form.phone}
                     onChange={(e) => setForm({ ...form, phone: e.target.value })}
-                    placeholder="0912345678"
+                    placeholder="0912345678 或 345678"
                     className="w-full bg-transparent text-right font-mono text-[17px] text-[var(--foreground)] outline-none placeholder:text-[var(--tertiary-label)]"
                   />
                 </FormField>
