@@ -1,4 +1,4 @@
-// LINE 記事本「社群設定」勾選批次刪除：哪些列還在用、勾母社群要帶哪些子群、刪除順序、確認視窗措辭。
+// LINE 記事本「社群設定」勾選批次刪除：哪些列還在用、勾母社群要帶哪些子群、刪除順序、確認彈窗的分類。
 //
 // 刪除本身沿用每一列那顆「刪除」（rpc_line_note_community_delete @ 20260909100000）：
 // 真的刪掉社群列＋記一筆「這個群組不要」，之後同步不會再長回來。外鍵連帶：
@@ -18,7 +18,8 @@
 // 另外母社群被刪的那一瞬間，子群會變成獨立社群；自動分享開著的話下次開團就自己發文了
 // ⇒ 勾母社群要連子群一起刪，而且子群一定排在母社群前面。
 //
-// ⓘ 一個 import 都沒有：純計算＋措辭，`node --test` 直接吃 .ts 就驗得到（同 forceStockout.ts）。
+// ⓘ 一個 import 都沒有：純計算，`node --test` 直接吃 .ts 就驗得到（同 forceStockout.ts）。
+//   確認彈窗的文字與紅字樣式在頁面上（要紅字點名還在用的，瀏覽器原生 confirm 做不到）。
 
 /** 只列這裡用得到的欄位；頁面上的 Community 型別可以直接傳進來 */
 export type BulkCommunity = {
@@ -36,9 +37,6 @@ export const IN_USE_AUTO_POST = "開團會自動發文";
 export const IN_USE_AUTO_SHARE = "子群自動分享中";
 export const IN_USE_CRAWL = "社群選品・廠商來源在讀";
 export const inUseSubsLabel = (n: number) => `有 ${n} 個子群跟著`;
-
-/** 沒在用的超過這麼多個，確認視窗只列前幾個 */
-export const CONFIRM_LIST_LIMIT = 10;
 
 export const communityName = (c: BulkCommunity) => c.home_name || c.home_id;
 export const isSubCommunity = (c: BulkCommunity) => c.share_from_community_id != null;
@@ -123,11 +121,30 @@ export function undeletedSubs(id: number, all: readonly BulkCommunity[], deleted
   return subsOf(id, all).filter((s) => !deleted.has(s.id));
 }
 
-/** 確認視窗要的數字；null＝數不出來（不是 0） */
+/** 確認彈窗要的數字；null＝數不出來（不是 0） */
 export type BulkDeleteCounts = { posts: number | null; comments: number | null; error: string | null };
 
-/** 第一次確認視窗的全文 */
-export function bulkDeleteConfirmText(ids: readonly number[], added: readonly number[], all: readonly BulkCommunity[], counts: BulkDeleteCounts): string {
+/** 確認彈窗上的數量：數不出來就寫「數不出來」，不能當成 0 */
+export const countText = (n: number | null, unit: string) => (n == null ? "數不出來" : `${n} ${unit}`);
+
+/** 確認彈窗要分區列出的東西（文字與樣式在頁面上） */
+export type BulkDeleteSummary = {
+  /** 要刪幾個（清單裡已經沒有的不算） */
+  total: number;
+  /** 還在用的：紅字點名＋理由，放最上面。被母社群帶進來、自動分享開著的子群也算 */
+  inUse: { c: BulkCommunity; reasons: string[] }[];
+  /** 還在用的裡面有廠商來源在讀的 ⇒ 多講一段廠商貼文圖會不見 */
+  crawl: boolean;
+  /** 因為母社群勾了才一起刪的子群 */
+  subs: { c: BulkCommunity; parentName: string }[];
+  /** 自己勾的、沒有任何還在用理由的（不含被母社群帶進來的子群） */
+  idle: BulkCommunity[];
+  /** 有還在用的 ⇒ 彈窗裡要多一個必勾框，沒勾不能按刪除 */
+  needsInUseAck: boolean;
+};
+
+/** 確認彈窗的分類：ids／added 就是 expandWithSubs 的結果 */
+export function bulkDeleteSummary(ids: readonly number[], added: readonly number[], all: readonly BulkCommunity[]): BulkDeleteSummary {
   const byId = new Map(all.map((c) => [c.id, c]));
   const addedSet = new Set(added);
   const targets = ids.map((id) => byId.get(id)).filter((c): c is BulkCommunity => c !== undefined);
@@ -137,55 +154,12 @@ export function bulkDeleteConfirmText(ids: readonly number[], added: readonly nu
   };
 
   const inUse = targets.map((c) => ({ c, reasons: inUseReasons(c, all) })).filter((x) => x.reasons.length > 0);
-  const subs = targets.filter((c) => addedSet.has(c.id));
-  const idle = targets.filter((c) => !addedSet.has(c.id) && inUseReasons(c, all).length === 0);
-
-  const out: string[] = [`刪除 ${targets.length} 個社群設定？`];
-  if (inUse.length) {
-    out.push("", `⚠ 其中 ${inUse.length} 個還在用：`);
-    for (const { c, reasons } of inUse) out.push(`・「${communityName(c)}」：${reasons.join("、")}`);
-    if (inUse.some(({ reasons }) => reasons.includes(IN_USE_CRAWL))) {
-      out.push("　（廠商來源在讀的：刪了廠商來源清單會少這群、不再讀新貼文，選品候選卡片上的廠商貼文圖會不見；候選商品本身留著）");
-    }
-  }
-  if (subs.length) {
-    out.push("", `因為母社群一起刪的子群 ${subs.length} 個：`);
-    for (const c of subs) out.push(`・「${communityName(c)}」（母社群「${parentName(c)}」）`);
-  }
-  if (idle.length) {
-    out.push("", `沒在用的 ${idle.length} 個：`);
-    for (const c of idle.slice(0, CONFIRM_LIST_LIMIT)) out.push(`・「${communityName(c)}」`);
-    if (idle.length > CONFIRM_LIST_LIMIT) out.push(`・…等 ${idle.length} 個`);
-  }
-
-  const num = (n: number | null, unit: string) => (n == null ? "數不出來" : `${n} ${unit}`);
-  out.push("", `會一起消失的後台紀錄：貼文紀錄 ${num(counts.posts, "篇")}、留言加單紀錄 ${num(counts.comments, "則")}。`);
-  if (counts.posts == null || counts.comments == null) {
-    out.push(`（數量查詢失敗${counts.error ? `：${counts.error}` : ""}；不確定的話先按取消，等一下再試）`);
-  }
-  out.push(
-    "",
-    "・LINE 上的貼文不會被刪。",
-    "・已經加出來的訂單不會動。",
-    "・之後按「同步社群」不會再自動長回來（要的話用「＋ 新增社群」再選一次）。",
-  );
-  return out.join("\n");
-}
-
-/** 有還在用的才跳：第二次確認，點明連還在用的也要刪。沒有還在用的回 null */
-export function bulkDeleteSecondConfirmText(ids: readonly number[], all: readonly BulkCommunity[]): string | null {
-  const byId = new Map(all.map((c) => [c.id, c]));
-  const inUse = ids
-    .map((id) => byId.get(id))
-    .filter((c): c is BulkCommunity => c !== undefined)
-    .map((c) => ({ c, reasons: inUseReasons(c, all) }))
-    .filter((x) => x.reasons.length > 0);
-  if (inUse.length === 0) return null;
-  return [
-    `再確認一次：連還在用的 ${inUse.length} 個也要刪？`,
-    "",
-    ...inUse.map(({ c, reasons }) => `・「${communityName(c)}」：${reasons.join("、")}`),
-    "",
-    "刪了之後這些群組的監聽、開團自動發文、自動分享、廠商來源讀取都會停掉，後台的舊紀錄救不回來。",
-  ].join("\n");
+  return {
+    total: targets.length,
+    inUse,
+    crawl: inUse.some(({ reasons }) => reasons.includes(IN_USE_CRAWL)),
+    subs: targets.filter((c) => addedSet.has(c.id)).map((c) => ({ c, parentName: parentName(c) })),
+    idle: targets.filter((c) => !addedSet.has(c.id) && inUseReasons(c, all).length === 0),
+    needsInUseAck: inUse.length > 0,
+  };
 }

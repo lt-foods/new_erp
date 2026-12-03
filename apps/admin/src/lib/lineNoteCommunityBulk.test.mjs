@@ -1,16 +1,16 @@
-// LINE 記事本「社群設定」勾選批次刪除：還在用的判斷、子群帶入、刪除順序、確認視窗措辭的純函式測試
+// LINE 記事本「社群設定」勾選批次刪除：還在用的判斷、子群帶入、刪除順序、確認彈窗分類的純函式測試
 //   node --test apps/admin/src/lib/lineNoteCommunityBulk.test.mjs
 // （Node 22.18+／24 會直接吃 .ts；測試檔用 .mjs 是為了不進 admin 的型別檢查範圍）
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  CONFIRM_LIST_LIMIT,
   IN_USE_AUTO_POST,
   IN_USE_AUTO_SHARE,
   IN_USE_CRAWL,
   IN_USE_LISTEN,
-  bulkDeleteConfirmText,
-  bulkDeleteSecondConfirmText,
+  bulkDeleteSummary,
+  communityName,
+  countText,
   deleteOrder,
   expandWithSubs,
   inUseReasons,
@@ -30,8 +30,6 @@ const comm = (id, over = {}) => ({
   share_from_community_id: null,
   ...over,
 });
-
-const COUNTS = { posts: 34, comments: 120, error: null };
 
 // ============================================================
 // 一、還在用的判斷
@@ -189,10 +187,10 @@ test("子群刪失敗時，母社群底下還有沒刪掉的子群", () => {
 });
 
 // ============================================================
-// 五、確認視窗措辭
+// 五、確認彈窗的分類（文字與紅字樣式在頁面上）
 // ============================================================
 
-test("確認視窗：要刪幾個、還在用的點名＋理由、子群點名、紀錄數量、三句保證", () => {
+test("確認彈窗：還在用的點名＋理由、被母社群帶進來的子群歸類、沒在用的不含子群", () => {
   const all = [
     comm(1, { home_name: "母社群甲", listen_enabled: true }),
     comm(2, { home_name: "子群乙", share_from_community_id: 1, auto_post_on_open: true }),
@@ -201,73 +199,76 @@ test("確認視窗：要刪幾個、還在用的點名＋理由、子群點名�
     comm(5, { home_name: "廠商戊", crawl_enabled: true }),
   ];
   const { ids, added } = expandWithSubs([1, 4, 5], all);
-  const text = bulkDeleteConfirmText(ids, added, all, COUNTS);
-  assert.match(text, /^刪除 5 個社群設定？/);
-  assert.match(text, /其中 3 個還在用/);
-  assert.match(text, /「母社群甲」：監聽中、有 2 個子群跟著/);
-  assert.match(text, /「子群乙」：子群自動分享中/);
-  assert.match(text, /「廠商戊」：社群選品・廠商來源在讀/);
-  assert.match(text, /候選卡片上的廠商貼文圖會不見/);
-  assert.match(text, /因為母社群一起刪的子群 2 個/);
-  assert.match(text, /「子群丙」（母社群「母社群甲」）/);
-  assert.match(text, /沒在用的 1 個：\n・「閒置丁」/);
-  assert.match(text, /貼文紀錄 34 篇、留言加單紀錄 120 則/);
-  assert.match(text, /LINE 上的貼文不會被刪/);
-  assert.match(text, /已經加出來的訂單不會動/);
-  assert.match(text, /不會再自動長回來/);
-  assert.match(text, /＋ 新增社群/);
+  const s = bulkDeleteSummary(ids, added, all);
+  assert.equal(s.total, 5);
+  // 還在用的：照要刪的順序，被帶進來但自動分享開著的子群也算
+  assert.deepEqual(s.inUse.map(({ c, reasons }) => [c.id, reasons]), [
+    [1, [IN_USE_LISTEN, inUseSubsLabel(2)]],
+    [5, [IN_USE_CRAWL]],
+    [2, [IN_USE_AUTO_SHARE]],
+  ]);
+  assert.equal(s.crawl, true);
+  assert.deepEqual(s.subs.map(({ c, parentName }) => [c.id, parentName]), [[2, "母社群甲"], [3, "母社群甲"]]);
+  // 子群丙開關全關，但它是被母社群帶進來的 ⇒ 不列在「沒在用」
+  assert.deepEqual(s.idle.map((c) => c.id), [4]);
+  assert.equal(s.needsInUseAck, true);
 });
 
-test("確認視窗：沒有還在用的就不出現警告；沒有廠商群組就不講候選卡片", () => {
+test("確認彈窗：自己勾的子群（母社群沒勾）開關全關＝沒在用，不算「因母社群一起刪」", () => {
+  const all = [comm(1), comm(2, { share_from_community_id: 1 })];
+  const s = bulkDeleteSummary([2], [], all);
+  assert.deepEqual(s.idle.map((c) => c.id), [2]);
+  assert.deepEqual(s.subs, []);
+  assert.deepEqual(s.inUse, []);
+});
+
+test("確認彈窗：沒有還在用的 ⇒ 不用勾必勾框、沒有廠商說明、沒有子群區", () => {
   const all = [comm(1), comm(2)];
-  const text = bulkDeleteConfirmText([1, 2], [], all, COUNTS);
-  assert.doesNotMatch(text, /還在用/);
-  assert.doesNotMatch(text, /候選卡片/);
-  assert.doesNotMatch(text, /因為母社群/);
+  const s = bulkDeleteSummary([1, 2], [], all);
+  assert.deepEqual(s.inUse, []);
+  assert.equal(s.needsInUseAck, false);
+  assert.equal(s.crawl, false);
+  assert.deepEqual(s.subs, []);
+  assert.deepEqual(s.idle.map((c) => c.id), [1, 2]);
 });
 
-test(`確認視窗：沒在用的超過 ${CONFIRM_LIST_LIMIT} 個只列前 ${CONFIRM_LIST_LIMIT} 個＋「等 N 個」`, () => {
+test("確認彈窗：只要有一個還在用就要勾必勾框；監聽中、開團自動發文都算", () => {
+  const all = [comm(1), comm(2, { auto_post_on_open: true }), comm(3, { listen_enabled: true })];
+  assert.equal(bulkDeleteSummary([1, 2], [], all).needsInUseAck, true);
+  assert.equal(bulkDeleteSummary([1, 3], [], all).needsInUseAck, true);
+  assert.equal(bulkDeleteSummary([1], [], all).needsInUseAck, false);
+  assert.equal(bulkDeleteSummary([], [], all).needsInUseAck, false);
+});
+
+test("確認彈窗：沒在用的全部列出來，不截斷", () => {
   const all = Array.from({ length: 23 }, (_, i) => comm(i + 1));
-  const text = bulkDeleteConfirmText(all.map((c) => c.id), [], all, COUNTS);
-  assert.match(text, /沒在用的 23 個/);
-  assert.match(text, /「群組10」/);
-  assert.doesNotMatch(text, /「群組11」/);
-  assert.match(text, /…等 23 個/);
+  const s = bulkDeleteSummary(all.map((c) => c.id), [], all);
+  assert.equal(s.total, 23);
+  assert.equal(s.idle.length, 23);
 });
 
-test("確認視窗：剛好 10 個不出現「等 N 個」", () => {
-  const all = Array.from({ length: 10 }, (_, i) => comm(i + 1));
-  const text = bulkDeleteConfirmText(all.map((c) => c.id), [], all, COUNTS);
-  assert.match(text, /「群組10」/);
-  assert.doesNotMatch(text, /…等/);
+test("確認彈窗：清單裡已經沒有的 id 不算在要刪的數量裡", () => {
+  const s = bulkDeleteSummary([1, 99], [], [comm(1)]);
+  assert.equal(s.total, 1);
+  assert.deepEqual(s.idle.map((c) => c.id), [1]);
 });
 
-test("確認視窗：數不出來就寫數不出來，不能當成 0", () => {
-  const all = [comm(1)];
-  const text = bulkDeleteConfirmText([1], [], all, { posts: null, comments: null, error: "連線逾時" });
-  assert.match(text, /貼文紀錄 數不出來、留言加單紀錄 數不出來/);
-  assert.match(text, /數量查詢失敗：連線逾時/);
-  assert.doesNotMatch(text, / 0 篇/);
-  assert.doesNotMatch(text, / 0 則/);
+test("確認彈窗：顯示名稱空白時用 homeId（母社群名也是）", () => {
+  const all = [comm(1, { home_name: null, home_id: "c-abc" }), comm(2, { home_name: "", home_id: "c-def", share_from_community_id: 1 })];
+  assert.equal(communityName(all[0]), "c-abc");
+  assert.equal(communityName(all[1]), "c-def");
+  const s = bulkDeleteSummary([1, 2], [2], all);
+  assert.deepEqual(s.subs.map(({ parentName }) => parentName), ["c-abc"]);
 });
 
-test("確認視窗：只有留言數不出來時，貼文照寫數字", () => {
-  const text = bulkDeleteConfirmText([1], [], [comm(1)], { posts: 0, comments: null, error: "x" });
-  assert.match(text, /貼文紀錄 0 篇、留言加單紀錄 數不出來/);
+test("確認彈窗：母社群不在清單裡時，母社群名退回它的 id", () => {
+  const all = [comm(2, { share_from_community_id: 999 })];
+  const s = bulkDeleteSummary([2], [2], all);
+  assert.deepEqual(s.subs.map(({ parentName }) => parentName), ["999"]);
 });
 
-test("確認視窗：顯示名稱空白時用 homeId", () => {
-  const all = [comm(1, { home_name: null, home_id: "c-abc" })];
-  assert.match(bulkDeleteConfirmText([1], [], all, COUNTS), /「c-abc」/);
-});
-
-test("第二次確認：只有勾到還在用的才跳，並點名", () => {
-  const all = [comm(1), comm(2, { home_name: "開團會發的", auto_post_on_open: true }), comm(3, { crawl_enabled: true })];
-  assert.equal(bulkDeleteSecondConfirmText([1], all), null);
-  assert.equal(bulkDeleteSecondConfirmText([], all), null);
-  const text = bulkDeleteSecondConfirmText([1, 2, 3], all);
-  assert.match(text, /連還在用的 2 個也要刪/);
-  assert.match(text, /「開團會發的」：開團會自動發文/);
-  assert.match(text, /「群組3」：社群選品・廠商來源在讀/);
-  assert.doesNotMatch(text, /「群組1」/);
+test("確認彈窗的數量：數不出來就寫數不出來，不能當成 0", () => {
+  assert.equal(countText(null, "篇"), "數不出來");
+  assert.equal(countText(0, "篇"), "0 篇");
+  assert.equal(countText(120, "則"), "120 則");
 });
