@@ -23,6 +23,9 @@ import { recallLineNotePost, recallLineNoteShare, shareLineNotePost } from "@/li
 import { canOperateLineNotes, useRole } from "@/lib/role";
 import { useHasStaffPerm } from "@/lib/staffPerms";
 import { campaignMatchScore, postTitle, WEAK_MATCH } from "@/lib/lineNoteCampaignMatch";
+import {
+  bulkDeleteSummary, communityName, countText, deleteOrder, expandWithSubs, inUseReasons, selectAllIds, undeletedSubs, type BulkDeleteCounts,
+} from "@/lib/lineNoteCommunityBulk";
 
 type Account = {
   id: number; label: string; status: "logged_out" | "pending_qr" | "active" | "error";
@@ -46,6 +49,8 @@ type Community = {
   remind_enabled: boolean; remind_time: string; remind_message: string | null;
   share_from_community_id: number | null;
   last_read_at: string | null; last_error: string | null;
+  // 社群選品「廠商來源 → LINE 群組」勾要讀的就是這一列（20261101000040）；批次刪除要知道它還在用
+  crawl_enabled: boolean;
 };
 type Post = {
   id: number; community_id: number; campaign_id: number | null; line_post_id: string | null; text: string | null;
@@ -480,11 +485,116 @@ function CommunitiesTab({ communities, accounts, stores, accountById, storeById,
   reload: () => Promise<void>; reloadPosts: () => Promise<void>; notify: (m: string) => void; fail: (e: unknown) => void;
 }) {
   const [form, setForm] = useState<CommunityForm | null>(null);
-  const [busy, setBusy] = useState<number | "save" | "homes" | "sync" | null>(null);
+  const [busy, setBusy] = useState<number | "save" | "homes" | "sync" | "bulk" | null>(null);
   const [homes, setHomes] = useState<Home[] | null>(null);
   // 新增時可以一次勾好幾個社群／群組，共用同一份設定（編輯時只認一個，所以不用）
   const [picked, setPicked] = useState<Home[]>([]);
   const [postFor, setPostFor] = useState<Community | null>(null);
+
+  // 勾選批次刪除（2026-12-03）：同步長出來、根本沒在用的群組太多，一列一列按「刪除」太慢。
+  // 刪除本身就是每列那顆「刪除」的 RPC，照 deleteOrder 一個一個叫（子群一定先於母社群）；
+  // 「還在用」的判斷、勾母社群帶出子群、確認彈窗的分類都在 @/lib/lineNoteCommunityBulk。
+  const [checked, setChecked] = useState<Set<number>>(() => new Set());
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
+  // 確認彈窗：開著的時候 busy 維持 "bulk"（表格、同步、新增都鎖住）。
+  // 連當下的清單一起存起來，彈窗上看到的＝按下刪除後真的照著刪的。
+  const [bulkConfirm, setBulkConfirm] = useState<{ ids: number[]; added: number[]; all: Community[]; counts: BulkDeleteCounts } | null>(null);
+  const [inUseAck, setInUseAck] = useState(false);
+  const bulkSummary = useMemo(() => bulkConfirm && bulkDeleteSummary(bulkConfirm.ids, bulkConfirm.added, bulkConfirm.all), [bulkConfirm]);
+  const bulkBusy = busy === "bulk";
+  const list = useMemo(() => communities ?? [], [communities]);
+  // 重新載入後已經不在清單上的 id 一律當沒勾（被別的地方刪掉的不會留在勾選數裡）
+  const liveChecked = useMemo(() => list.filter((c) => checked.has(c.id)).map((c) => c.id), [list, checked]);
+  const expanded = useMemo(() => expandWithSubs(liveChecked, list), [liveChecked, list]);
+  const viaParent = useMemo(() => new Set(expanded.added), [expanded]);
+  const reasonsById = useMemo(() => new Map(list.map((c) => [c.id, inUseReasons(c, list)])), [list]);
+  // 表頭「全選」只管沒在用的；還在用的要自己一個一個勾
+  const idleIds = useMemo(() => selectAllIds(list), [list]);
+  const allIdleChecked = idleIds.length > 0 && idleIds.every((id) => checked.has(id));
+  const toggleOne = (id: number, on: boolean) => setChecked((prev) => {
+    const next = new Set(prev);
+    if (on) next.add(id); else next.delete(id);
+    return next;
+  });
+  const toggleAllIdle = () => setChecked((prev) => {
+    const next = new Set(prev);
+    for (const id of idleIds) { if (allIdleChecked) next.delete(id); else next.add(id); }
+    return next;
+  });
+
+  // 按「刪除勾選的 N 個」：先數會一起消失的紀錄，再打開確認彈窗（還沒刪任何東西）
+  const askBulkRemove = async () => {
+    const { ids, added } = expanded;
+    if (ids.length === 0 || busy !== null) return;
+    setBusy("bulk");
+    const sb = getSupabase();
+    // 先數會一起消失的紀錄（同帳號分頁刪帳號）。留言不把幾千個貼文 id 塞進網址，
+    // 改用貼文關聯過濾（同 CommentsTab 的 !inner）。數不出來就照實講，不當成 0。
+    let counts: BulkDeleteCounts;
+    try {
+      const [pc, cc] = await Promise.all([
+        sb.from("line_note_posts").select("id", { count: "exact", head: true }).in("community_id", ids),
+        sb.from("line_note_comments").select("id,line_note_posts!inner(community_id)", { count: "exact", head: true })
+          .in("line_note_posts.community_id", ids),
+      ]);
+      const err = pc.error ?? cc.error;
+      counts = {
+        posts: pc.error ? null : pc.count ?? null,
+        comments: cc.error ? null : cc.count ?? null,
+        error: err ? translateRpcError(err) : null,
+      };
+    } catch (e) {
+      counts = { posts: null, comments: null, error: translateRpcError(e) };
+    }
+    setInUseAck(false);
+    setBulkConfirm({ ids, added, all: list, counts });
+  };
+  // 彈窗按取消／✕／點背景：什麼都不刪，勾選留著
+  const cancelBulkRemove = () => {
+    setBulkConfirm(null);
+    setInUseAck(false);
+    setBusy(null);
+  };
+
+  const bulkRemove = async () => {
+    if (!bulkConfirm || !bulkSummary || (bulkSummary.needsInUseAck && !inUseAck)) return;
+    // 照彈窗打開那一刻的清單刪（＝畫面上確認過的那份）
+    const { ids, all } = bulkConfirm;
+    setBulkConfirm(null);
+    setInUseAck(false);
+    const sb = getSupabase();
+    const order = deleteOrder(ids, all);
+    const byId = new Map(all.map((c) => [c.id, c]));
+    const deleted = new Set<number>();
+    const failed: string[] = [];
+    setBulkProgress({ done: 0, total: order.length });
+    try {
+      for (let i = 0; i < order.length; i++) {
+        const id = order[i];
+        const c = byId.get(id);
+        const name = c ? communityName(c) : String(id);
+        // 子群沒刪掉就先不刪母社群：母社群一刪，子群會變成獨立社群自己發文
+        const left = undeletedSubs(id, all, deleted);
+        if (left.length) {
+          failed.push(`${name}：先不刪，底下的子群「${left.map(communityName).join("、")}」沒刪掉（母社群先刪的話，子群會變成獨立社群自己發文）`);
+        } else {
+          const { error } = await sb.rpc("rpc_line_note_community_delete", { p_id: id });
+          if (error) failed.push(`${name}：${translateRpcError(error)}`); else deleted.add(id);
+        }
+        setBulkProgress({ done: i + 1, total: order.length });
+      }
+    } catch (e) {
+      failed.push(`後面的沒跑完：${translateRpcError(e)}`);
+    }
+    // 清單重新載入完才放開按鈕，不然還看得到剛刪掉的列、按下去只會報錯
+    try { await reload(); } finally {
+      setBulkProgress(null);
+      setBusy(null);
+      setChecked(new Set());
+    }
+    if (deleted.size) notify(`已刪除 ${deleted.size} 個社群`);
+    if (failed.length) fail(new Error(`${order.length - deleted.size} 個沒刪成功：\n${failed.join("\n")}`));
+  };
 
   // 新增模式下勾了社群 = 批次建立；編輯模式永遠是單一社群
   const multi = form?.id === null && picked.length > 0;
@@ -633,23 +743,62 @@ function CommunitiesTab({ communities, accounts, stores, accountById, storeById,
         </p>
         <div className="flex shrink-0 gap-2">
           <SpinButton type="button" className={btn} loading={busy === "sync"} onClick={syncAll}
-            disabled={accounts.length === 0}>同步社群</SpinButton>
-          <button type="button" className={btnPrimary} onClick={openNew} disabled={accounts.length === 0}>＋ 新增社群</button>
+            disabled={accounts.length === 0 || bulkBusy}>同步社群</SpinButton>
+          <button type="button" className={btnPrimary} onClick={openNew} disabled={accounts.length === 0 || bulkBusy}>＋ 新增社群</button>
         </div>
       </div>
+      {liveChecked.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm dark:border-red-900 dark:bg-red-950/40">
+          <span>
+            已勾 {liveChecked.length} 個
+            {expanded.added.length > 0 && <span className="text-zinc-600 dark:text-zinc-300">，另有 {expanded.added.length} 個子群會跟著母社群一起刪</span>}
+          </span>
+          <button type="button" className={btn} disabled={bulkBusy} onClick={() => setChecked(new Set())}>取消勾選</button>
+          <SpinButton type="button" loading={bulkBusy && bulkProgress === null && bulkConfirm === null} disabled={busy !== null} onClick={askBulkRemove}
+            className="rounded bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50">
+            {bulkProgress
+              ? `刪除中 ${bulkProgress.done}/${bulkProgress.total}`
+              : `刪除勾選的 ${liveChecked.length} 個${expanded.ids.length > liveChecked.length ? `（連子群共 ${expanded.ids.length} 個）` : ""}`}
+          </SpinButton>
+          <span className="text-xs text-zinc-500">表頭「全選」只會勾沒在用的；有黃色標籤的是還在用，要刪得自己勾。</span>
+        </div>
+      )}
       <Table>
-        <THead><Th>社群</Th><Th>帳號</Th><Th>店家</Th><Th>收哪類團</Th><Th>監聽</Th><Th>讀取時間</Th><Th>開團自動發文</Th><Th>最後讀取</Th><Th align="right">操作</Th></THead>
+        <THead>
+          <Th className="w-8">
+            <input type="checkbox" aria-label="全選沒在用的社群" title="全選沒在用的（有黃色標籤的還在用，要自己一個一個勾）"
+              checked={allIdleChecked}
+              ref={(el) => { if (el) el.indeterminate = !allIdleChecked && liveChecked.length > 0; }}
+              disabled={bulkBusy || idleIds.length === 0}
+              onChange={toggleAllIdle} />
+          </Th>
+          <Th>社群</Th><Th>帳號</Th><Th>店家</Th><Th>收哪類團</Th><Th>監聽</Th><Th>讀取時間</Th><Th>開團自動發文</Th><Th>最後讀取</Th><Th align="right">操作</Th>
+        </THead>
         <TBody>
-          {communities === null ? <LoadingRow colSpan={9} /> : communities.length === 0 ? <EmptyRow colSpan={9}>還沒有社群</EmptyRow> : communities.map((c) => {
+          {communities === null ? <LoadingRow colSpan={10} /> : communities.length === 0 ? <EmptyRow colSpan={10}>還沒有社群</EmptyRow> : communities.map((c) => {
             const a = accountById.get(c.account_id);
+            const reasons = reasonsById.get(c.id) ?? [];
+            const withParent = viaParent.has(c.id);
             return (
               <Tr key={c.id}>
+                <Td className="w-8">
+                  <input type="checkbox" aria-label={`勾選「${communityName(c)}」`}
+                    checked={withParent || checked.has(c.id)}
+                    disabled={bulkBusy || withParent}
+                    title={withParent ? "母社群勾了，這個子群會一起刪" : undefined}
+                    onChange={(e) => toggleOne(c.id, e.target.checked)} />
+                </Td>
                 <Td>
                   <div>{c.home_name || c.home_id}</div>
                   <div className="text-xs text-zinc-500">{KIND_LABEL[c.home_kind]} · <span className="font-mono">{c.home_id}</span></div>
                   {c.share_from_community_id != null && (
                     <div className="text-xs text-sky-700 dark:text-sky-400">
                       ↳ 子群：跟著「{(communities ?? []).find((x) => x.id === c.share_from_community_id)?.home_name ?? c.share_from_community_id}」分享，不發文
+                    </div>
+                  )}
+                  {reasons.length > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1" title="還在用：表頭「全選」不會勾到它">
+                      {reasons.map((r) => <Badge key={r} tone="amber">{r}</Badge>)}
                     </div>
                   )}
                   {c.last_error && <div className="text-xs text-red-600">{c.last_error}</div>}
@@ -669,10 +818,10 @@ function CommunitiesTab({ communities, accounts, stores, accountById, storeById,
                 <Td>{fmt(c.last_read_at)}</Td>
                 <Td align="right">
                   <div className="flex justify-end gap-1 whitespace-nowrap">
-                    {c.share_from_community_id == null && <SpinButton type="button" className={btn} loading={busy === c.id} onClick={() => readNow(c)}>立即讀取</SpinButton>}
-                    {c.share_from_community_id == null && <button type="button" className={btn} onClick={() => setPostFor(c)}>發文</button>}
-                    <button type="button" className={btn} onClick={() => openEdit(c)}>編輯</button>
-                    <SpinButton type="button" className={`${btn} text-red-600`} loading={busy === c.id} onClick={() => remove(c)}>刪除</SpinButton>
+                    {c.share_from_community_id == null && <SpinButton type="button" className={btn} loading={busy === c.id} disabled={bulkBusy} onClick={() => readNow(c)}>立即讀取</SpinButton>}
+                    {c.share_from_community_id == null && <button type="button" className={btn} disabled={bulkBusy} onClick={() => setPostFor(c)}>發文</button>}
+                    <button type="button" className={btn} disabled={bulkBusy} onClick={() => openEdit(c)}>編輯</button>
+                    <SpinButton type="button" className={`${btn} text-red-600`} loading={busy === c.id} disabled={bulkBusy} onClick={() => remove(c)}>刪除</SpinButton>
                   </div>
                 </Td>
               </Tr>
@@ -912,6 +1061,74 @@ function CommunitiesTab({ communities, accounts, stores, accountById, storeById,
       {postFor && (
         <PostCampaignModal community={postFor} communities={communities ?? []} accountById={accountById}
           onClose={() => setPostFor(null)} notify={notify} fail={fail} reloadPosts={reloadPosts} />
+      )}
+
+      {bulkConfirm && bulkSummary && (
+        <Modal title={`刪除 ${bulkSummary.total} 個社群設定？`} onClose={cancelBulkRemove} wide>
+          <div className="space-y-3 text-sm">
+            {bulkSummary.inUse.length > 0 && (
+              <div className="rounded border border-red-300 bg-red-50 p-3 text-red-600 dark:border-red-800 dark:bg-red-950/40 dark:text-red-400">
+                <div className="font-semibold">⚠ 其中 {bulkSummary.inUse.length} 個還在用：</div>
+                <ul className="mt-1 space-y-0.5">
+                  {bulkSummary.inUse.map(({ c, reasons }) => (
+                    <li key={c.id}>・<b>{communityName(c)}</b>：{reasons.join("、")}</li>
+                  ))}
+                </ul>
+                {bulkSummary.crawl && (
+                  <p className="mt-2 text-xs">
+                    廠商來源在讀的：刪了廠商來源清單會少這群、不再讀新貼文，選品候選卡片上的廠商貼文圖會不見；候選商品本身留著。
+                  </p>
+                )}
+              </div>
+            )}
+            {bulkSummary.subs.length > 0 && (
+              <div>
+                <div className="font-medium">因為母社群一起刪的子群 {bulkSummary.subs.length} 個：</div>
+                <ul className="mt-1 space-y-0.5">
+                  {bulkSummary.subs.map(({ c, parentName }) => (
+                    <li key={c.id}>・{communityName(c)}<span className="text-zinc-500">（母社群「{parentName}」）</span></li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {bulkSummary.idle.length > 0 && (
+              <div>
+                <div className="font-medium">沒在用的 {bulkSummary.idle.length} 個：</div>
+                <ul className="mt-1 max-h-40 space-y-0.5 overflow-y-auto rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700">
+                  {bulkSummary.idle.map((c) => <li key={c.id}>・{communityName(c)}</li>)}
+                </ul>
+              </div>
+            )}
+            <div>
+              會一起消失的後台紀錄：貼文紀錄 <b>{countText(bulkConfirm.counts.posts, "篇")}</b>、留言加單紀錄 <b>{countText(bulkConfirm.counts.comments, "則")}</b>。
+              {(bulkConfirm.counts.posts == null || bulkConfirm.counts.comments == null) && (
+                <div className="mt-1 text-xs text-red-600 dark:text-red-400">
+                  （數量查詢失敗{bulkConfirm.counts.error ? `：${bulkConfirm.counts.error}` : ""}；不確定的話先按取消，等一下再試）
+                </div>
+              )}
+            </div>
+            <ul className="space-y-0.5 text-xs text-zinc-600 dark:text-zinc-400">
+              <li>・LINE 上的貼文不會被刪。</li>
+              <li>・已經加出來的訂單不會動。</li>
+              <li>・之後按「同步社群」不會再自動長回來（要的話用「＋ 新增社群」再選一次）。</li>
+            </ul>
+            {bulkSummary.needsInUseAck && (
+              <label className="flex items-start gap-2 rounded border border-red-300 p-2 text-red-600 dark:border-red-800 dark:text-red-400">
+                <input type="checkbox" className="mt-0.5" checked={inUseAck} onChange={(e) => setInUseAck(e.target.checked)} />
+                <span>
+                  我確定連還在用的 {bulkSummary.inUse.length} 個也要刪（監聽、開團自動發文、自動分享、廠商來源讀取都會停掉，後台舊紀錄救不回來）
+                </span>
+              </label>
+            )}
+          </div>
+          <div className="mt-4 flex justify-end gap-2">
+            <button type="button" className={btn} onClick={cancelBulkRemove}>取消</button>
+            <button type="button" disabled={bulkSummary.needsInUseAck && !inUseAck} onClick={bulkRemove}
+              className="rounded bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50">
+              刪除 {bulkSummary.total} 個
+            </button>
+          </div>
+        </Modal>
       )}
     </div>
   );
