@@ -11,7 +11,6 @@
 // 投影：等距圓柱 + cos(中心緯度) 修正經度，單一縮放比例套 x/y ⇒ 圖上距離等比，
 // 右下角的比例尺才有意義（範圍小到不需要 Web Mercator）。
 
-import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { getSupabase } from "@/lib/supabase";
 import { translateRpcError } from "@/lib/rpcError";
@@ -175,8 +174,7 @@ export default function StoreHeatMap({ focusStoreId }: { focusStoreId?: number |
               <div className="flex h-[240px] items-center justify-center px-6 text-center text-sm text-zinc-500">
                 {loading ? "載入中…" : (
                   <span>
-                    還沒有任何門市設定經緯度。<br />
-                    到 <Link href="/stores" className="text-blue-600 hover:underline dark:text-blue-400">門市</Link> 頁編輯門市、填入「緯度 / 經度」後就會出現在這張圖上。
+                    還沒有任何門市設定經緯度。
                   </span>
                 )}
               </div>
@@ -318,7 +316,6 @@ export default function StoreHeatMap({ focusStoreId }: { focusStoreId?: number |
                 </span>
               ))}
               {unplottedRanked.length > 8 && <span>等 {unplottedRanked.length} 家</span>}
-              <Link href="/stores" className="text-blue-600 hover:underline dark:text-blue-400">去設定 →</Link>
             </div>
           )}
         </div>
