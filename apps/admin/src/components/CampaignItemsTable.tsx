@@ -54,6 +54,12 @@ type ResyncPreview = {
   description_changed?: boolean;
   description_before?: string | null;
   description_after?: string | null;
+  // 訂單回填擴大到「已確認但還沒取貨」（20261211000000）。
+  // 有 orders_scope 時 pending_* / amount_* 的口徑是「待確認＋已確認未取貨」，
+  // confirmed_* 是其中已確認的那一部分；SQL 還沒套上時這三個欄位不存在 → 照舊只寫「待確認」。
+  orders_scope?: string;
+  confirmed_orders?: number;
+  confirmed_order_lines?: number;
 };
 
 // 文案預覽顯示完整內容（新加的規格行常在後段）：HTML 轉純文字、保留換行，長的在框內捲動。
@@ -284,7 +290,7 @@ export function CampaignItemsTable({
           {canResync && (
             <SpinButton
               onClick={runPreview}
-              title="從商品重新同步開團名稱、文案、單價（現行零售價），並回填本團『待確認』訂單金額"
+              title="從商品重新同步開團名稱、文案、單價（現行零售價），並回填本團還沒取貨的訂單金額（已取貨的不動）"
               className="rounded-md border border-blue-300 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 dark:border-blue-800 dark:text-blue-300 dark:hover:bg-blue-950"
             >
               重新同步商品/價格
@@ -496,11 +502,18 @@ export function CampaignItemsTable({
               <li>商品明細重新定價：<b>{preview.items_repriced}</b> 項</li>
               <li>補上缺漏的 active 規格：<b>{preview.skus_added}</b> 項</li>
               <li>
-                回填「待確認」訂單：<b>{preview.pending_orders}</b> 筆訂單／
+                回填{preview.orders_scope === "unpicked" ? "還沒取貨的" : "「待確認」"}訂單：
+                <b>{preview.pending_orders}</b> 筆訂單／
                 <b>{preview.pending_order_lines}</b> 項明細
+                {preview.orders_scope === "unpicked" && (preview.confirmed_order_lines ?? 0) > 0 && (
+                  <span className="text-amber-700 dark:text-amber-300">
+                    （其中已確認、還沒取貨：{preview.confirmed_orders} 筆訂單／
+                    {preview.confirmed_order_lines} 項，客人取貨時會照新價收）
+                  </span>
+                )}
               </li>
               <li>
-                待確認訂單金額：
+                {preview.orders_scope === "unpicked" ? "未取貨" : "待確認"}訂單金額：
                 <span className="font-mono text-zinc-400 line-through">
                   ${Number(preview.amount_before).toLocaleString()}
                 </span>
