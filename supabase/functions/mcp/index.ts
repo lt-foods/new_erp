@@ -178,6 +178,113 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "get_campaign",
+    title: "團的明細",
+    description: "單一團的品項、團購價、原價、上限、有沒有斷貨，以及本店各品項的單數 / 件數 / 已取件數。需要團號（GRP-…）。",
+    inputSchema: {
+      type: "object",
+      properties: { store_id: STORE_ID, campaign_no: { type: "string", description: "團號，例：GRP-20261209-046" } },
+      required: ["campaign_no"],
+    },
+  },
+  {
+    name: "search_products",
+    title: "商品搜尋",
+    description: "用關鍵字找商品規格（sku_id）、原價、最近一次開團的團號與團購價、本店目前庫存。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        keyword: { type: "string", description: "商品名、規格或商品編號，至少 2 個字" },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "預設 20" },
+      },
+      required: ["keyword"],
+    },
+  },
+  {
+    name: "get_stock",
+    title: "本店庫存",
+    description:
+      "本店庫存：在庫、已答應客人還沒取、還能再配（free_to_allocate）。給 keyword 查特定商品；不給就列有庫存的品項。" +
+      "only：free（還能配的）、short（帳上不夠給客人的）、negative（帳上負數）。總倉帳號要帶 store_id。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        keyword: { type: "string", description: "商品關鍵字（選填）" },
+        only: { type: "string", enum: ["free", "short", "negative"] },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "預設 50" },
+      },
+    },
+  },
+  {
+    name: "list_aid_board",
+    title: "互助交流板",
+    description:
+      "互助板上進行中的貼文（釋出 / 求貨）。scope：others（別店的，預設）、mine（自己的）、all。can_claim=true 的可以到後台認領。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string", enum: ["others", "mine", "all"] },
+        type: { type: "string", enum: ["offer", "request"], description: "offer=釋出、request=求貨" },
+        keyword: { type: "string", description: "商品關鍵字（選填）" },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "預設 50" },
+      },
+    },
+  },
+  {
+    name: "list_restock_requests",
+    title: "補貨申請",
+    description: "本店的補貨申請與目前狀態（待審核、已核准、已出貨、已收貨、退回…）與品項。status=open 只看還沒收貨的。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        status: { type: "string", enum: ["open", "pending", "approved_transfer", "approved_pr", "shipped", "received", "rejected", "cancelled"] },
+        days: { type: "integer", minimum: 1, maximum: 180, description: "往前幾天，預設 30" },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "預設 30" },
+      },
+    },
+  },
+  {
+    name: "find_customer_orders",
+    title: "找客人的單",
+    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。沒有電話。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        keyword: { type: "string", description: "暱稱、LINE 名稱或會員編號" },
+        include_closed: { type: "boolean", description: "true = 連已完成 / 取消的單一起列" },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "預設 30" },
+      },
+      required: ["keyword"],
+    },
+  },
+  {
+    name: "top_items",
+    title: "熱銷排行",
+    description: "期間內本店訂量最多的商品（件數、單數、金額、已取件數），預設最近 30 天，最多 93 天。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        date_from: { type: "string", format: "date" },
+        date_to: { type: "string", format: "date" },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "預設 20" },
+      },
+    },
+  },
+  {
+    name: "list_stockouts",
+    title: "最近斷貨",
+    description: "最近斷貨的品項、哪個團、影響本店幾張單（附單號）。預設 7 天。",
+    inputSchema: {
+      type: "object",
+      properties: { store_id: STORE_ID, days: { type: "integer", minimum: 1, maximum: 60 } },
+    },
+  },
 ].map((t) => ({ ...t, annotations: { readOnlyHint: true, openWorldHint: false } }));
 
 // 會寫入的工具：一定要店長在對話裡明確說好才呼叫
