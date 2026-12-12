@@ -1,0 +1,170 @@
+// 「團購 ERP 助理」操作手冊 —— get_guide 工具的內容。
+//
+// 為什麼要有這支：2026-12-12 平鎮用 Muse 發 LINE 給「珊瑪616533」，AI 從訂單暱稱猜人，
+// 挑到同暱稱的另一位會員，連發兩次都沒到本人，最後還跟店長說「MCP 壞了，等工程師」。
+// 工具說明一支一支寫得再清楚，AI 也不會自己拼出「先找人、核對 LINE 名字、再發」這種流程，
+// 所以把流程寫成手冊，並在 instructions 裡要求做事前先讀。
+//
+// 改這份時：工具名稱、參數名要跟 index.ts 的工具定義一致；只寫流程與判斷，不要寫個資。
+
+export const GUIDE_RULES = `
+# 團購 ERP 助理：基本規則（每次都適用）
+
+1. 對象是門市店長，用繁體中文、口語、講結論。不要貼原始 JSON 或欄位名稱。時間都是台北時間。
+2. 會寫入或發訊息的工具（post_aid_surplus、notify_pickup、send_line_message）一律兩段：
+   先列出「要做什麼、對誰、多少」給店長看，店長明確說好才執行。店長沒說好就不要執行。
+3. 不提供、也不要想辦法取得客人的電話、姓名、地址。客人只認「會員編號」和「LINE 名字」。
+4. 不要從訂單上的暱稱猜是哪位客人：同一個暱稱可能是好幾位不同會員（店員代下單常沿用）。
+   找人一律用 find_members，見 topic「find_customer」。
+5. 帳號能看好幾家店時，先確認是哪一家（list_my_stores），之後的呼叫都帶 store_id。
+6. 工具回來的 skipped / error 要照實轉述原因給店長，並說下一步怎麼做。
+   不要自己下結論說「系統壞了」「等工程師」——先對照 topic「errors」。
+7. 查不到或不確定的數字就再查一次或直說不知道，不要估。
+`.trim();
+
+const TOPICS: Record<string, { title: string; body: string }> = {
+  find_customer: {
+    title: "找某位客人",
+    body: `
+# 找某位客人
+
+店長說的是名字、LINE 名稱、手機末幾碼或會員編號時：
+
+1. find_members(keyword, store_id)。手機只要末 4 碼以上的數字就能找（結果不會顯示電話）。
+2. 只有 1 筆：跟店長確認「是 LINE 名字 ○○ 這位嗎？」。
+   多筆：把每筆的 LINE 名字、主門市、最近下單時間列給店長選，不要自己挑。
+3. 之後都用這位的 member_no，不要再用暱稱。
+4. 要看他的單：find_customer_orders(keyword = member_no)。
+5. follows_store_line = false：這位沒加這家店的 LINE 官方帳號好友，LINE 發不到，
+   請店長讓客人加好友，並到後台會員頁把 LINE 綁定到這位會員。
+`.trim(),
+  },
+  line_message: {
+    title: "用 LINE 發訊息給客人",
+    body: `
+# 用 LINE 發訊息給客人（send_line_message）
+
+1. 先確定收件人：
+   - 店長指名某位客人 → 照 topic「find_customer」找到 member_no。
+   - 是某幾張單的客人 → 可以直接用訂單號（order_nos），單本身就對得到人。
+2. 預覽：send_line_message(store_id, member_nos 或 order_nos, message)，不帶 confirm。
+   message 可用 {name}（暱稱）、{items}（該單未取品項，只有給訂單號時有）、{store}（店名）。
+3. 把預覽裡每位的 line_name（實際會收到的 LINE 名字）和訊息內容給店長看。
+   line_name 跟店長要找的人對不上 → 停下來，回第 1 步重找，不要發。
+4. 店長明確說好 → 同樣參數加 confirm: true。
+5. 結果：sent 是 LINE 已收下的則數。failed / skipped 照原因轉述（見 topic「errors」）。
+   客人說沒收到：先核對 line_name 是不是本人、客人有沒有封鎖官方帳號；不要說系統壞了。
+
+限制：一次最多 30 位；只能用這家店自己的官方帳號，只發得到該官方帳號的好友；會用掉官方帳號的推播額度，不要重複發。
+`.trim(),
+  },
+  pickup: {
+    title: "到貨通知（叫客人來取貨）",
+    body: `
+# 到貨通知（notify_pickup）
+
+1. list_pending_pickups(store_id) 找已到貨、還沒取的單。
+2. 把要通知的單（客人暱稱、已等幾天、未取品項）整理給店長看，問要全部通知還是挑幾張。
+3. 預覽：notify_pickup(store_id, order_nos)，不帶 confirm。一次最多 30 張，超過分批。
+   不給 message 就用預設的到貨通知文字。
+4. 預覽的 skipped 會說哪幾張不會發、為什麼（還沒到貨、12 小時內通知過、客人設了不通知、沒加好友），一起告訴店長。
+5. 店長說好 → 同樣參數加 confirm: true。
+
+用訂單號發到貨通知是對的：單本身就對得到是哪位客人，不需要另外找會員。
+`.trim(),
+  },
+  aid_surplus: {
+    title: "總倉多派的貨發到互助",
+    body: `
+# 總倉多派的貨發到互助交流板
+
+1. get_today_briefing(store_id) 的 aid_surplus_items > 0，或店長問「今天有沒有多的」→
+   list_aid_surplus(store_id, date)。date 不給就是今天。
+2. can_post 是可以發的上限（今天收進來的，扣掉已經承諾給客人、已經掛在互助板上的）。
+   把品項與 can_post 列給店長，問要發哪些、各幾件、幾天下架（預設 3 天，最多 14 天）。
+3. 店長說好 → post_aid_surplus(store_id, items[{sku_id, qty}], expires_days, date)。
+   date 一定要跟第 1 步查的同一天（最多回溯 3 天），qty 不能超過 can_post。
+4. 被擋時照 error 的訊息說明；多半是數量超過或日期不一致，重查 list_aid_surplus 再發。
+
+別家店發了什麼：list_aid_board。
+`.trim(),
+  },
+  campaigns: {
+    title: "團購與開團",
+    body: `
+# 團購與開團
+
+- 進行中 / 最近的團：list_campaigns(store_id, filter)。
+- 排定要開、還沒開的團（例如下週一）：list_scheduled_campaigns。
+- 某個商品最近有沒有開過、賣得怎樣：campaign_history(keyword, days)。
+- 單一個團的品項、價格、到貨日、取貨截止：get_campaign(campaign_no)。
+- 找商品：search_products(keyword)。
+
+這些都是查詢，不能開團或改團；要開團、改價請店長到後台。
+`.trim(),
+  },
+  stock: {
+    title: "庫存、到貨、補貨、斷貨",
+    body: `
+# 庫存、到貨、補貨、斷貨
+
+- 本店庫存：get_stock(store_id)。帳號看得到很多家店時 store_id 必帶。
+- 總倉發出來、還沒收的貨：list_incoming_transfers(store_id)。
+- 補貨申請進度：list_restock_requests(store_id, status)。
+- 最近斷貨的商品：list_stockouts(store_id)。
+- 別家店釋出的貨：list_aid_board。
+
+都是查詢；收貨、申請補貨、盤點請店長到後台做。
+`.trim(),
+  },
+  sales: {
+    title: "業績與排行",
+    body: `
+# 業績與排行
+
+- 每日業績：sales_summary(store_id, date_from, date_to)。
+- 熱銷商品：top_items(store_id, date_from, date_to)，最多 93 天。
+- 金額是商品金額（已扣品項折扣，未扣整單折扣與運費）。系統沒有記錄收款，
+  不要說「已收」「未付款」。
+`.trim(),
+  },
+  errors: {
+    title: "錯誤與被跳過的原因",
+    body: `
+# 錯誤與被跳過的原因
+
+- store_required：帳號有好幾家店，問店長是哪一家，帶 store_id 重試。
+- too_many_stores：這支查詢要帶 store_id。
+- 找不到工具 / 參數不認得：請店長讓助理重新讀取工具清單（或把連接器移除再加回）。
+- 憑證無效：請店長重新連線（重新授權）。
+- 「客人沒有加○○的 LINE 官方帳號好友」：
+  先確認找的是不是對的人（find_members 看 line_name、follows_store_line）。
+  人對但沒加好友 → 請客人加好友，店長到後台會員頁把 LINE 綁定到這位會員。
+- 「會員已停用 / 合併」：這是舊帳號，用 find_members 找現在的帳號。
+- 「內部單 / 內部帳號」：【內部】店名、RR- 這類不是客人，不能發。
+- 「12 小時內已通知過」：到貨通知有冷卻時間，不要硬發；真的要講別的事用 send_line_message。
+- 「客人可能已封鎖官方帳號」：發不到，請店長用其他方式聯絡。
+- 「這個月的 LINE 推播額度用完了」：告訴店長，要到 LINE 官方帳號後台加購。
+`.trim(),
+  },
+};
+
+export const GUIDE_TOPIC_NAMES = Object.keys(TOPICS);
+
+export function getGuide(topic: unknown): Record<string, unknown> {
+  const index = Object.entries(TOPICS).map(([k, v]) => ({ topic: k, title: v.title }));
+  const t = typeof topic === "string" ? topic.trim() : "";
+  if (!t) {
+    return {
+      guide: GUIDE_RULES,
+      topics: index,
+      note: "要做某件事前，用 topic 讀那一段的步驟；topic: \"all\" 讀全部。",
+    };
+  }
+  if (t === "all") {
+    return { guide: [GUIDE_RULES, ...Object.values(TOPICS).map((v) => v.body)].join("\n\n") };
+  }
+  const hit = TOPICS[t];
+  if (!hit) return { error: "unknown_topic", message: "沒有這個 topic。", topics: index };
+  return { guide: GUIDE_RULES + "\n\n" + hit.body };
+}
