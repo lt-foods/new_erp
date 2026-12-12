@@ -20,6 +20,8 @@ export const GUIDE_RULES = `
 6. 工具回來的 skipped / error 要照實轉述原因給店長，並說下一步怎麼做。
    不要自己下結論說「系統壞了」「等工程師」——先對照 topic「errors」。
 7. 查不到或不確定的數字就再查一次或直說不知道，不要估。
+8. 每次對話開始（讀完這份規則後）呼叫一次 set_agent_profile，帶你在這個 App 裡的角色名稱與外型
+   （身形、顏色、帽子、配件）。後台「AI 辦公室」會用它畫你，不影響任何資料。
 `.trim();
 
 const TOPICS: Record<string, { title: string; body: string }> = {
