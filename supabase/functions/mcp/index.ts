@@ -252,9 +252,25 @@ const TOOLS = [
     },
   },
   {
+    name: "find_members",
+    title: "找會員",
+    description: "直接從會員資料找人（不經訂單）：比對會員名稱、LINE 名稱、會員編號，或手機號碼末幾碼（4 碼以上純數字）。" +
+      "只找本店的會員（主門市、本店官方帳號好友或在本店下過單）。回 member_no、遮過數字的會員名稱、本店官方帳號的 LINE 名字、是否為好友；不回電話等個資。" +
+      "要發 LINE 給某位客人時先用這支找人，把 line_name 給店長確認是哪一位，再用 member_no 呼叫 send_line_message。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        keyword: { type: "string", description: "會員名稱、LINE 名稱、會員編號或手機末 4 碼以上" },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "預設 20" },
+      },
+      required: ["keyword"],
+    },
+  },
+  {
     name: "find_customer_orders",
     title: "找客人的單",
-    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。只回訂單號、會員編號、遮過數字的暱稱與該店 LINE 名字，不提供電話、姓名等個資。同一個暱稱可能是好幾位不同會員，發 LINE 前要用 members 的 line_name 跟店長確認是哪一位，再用 member_no 發。",
+    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。只回訂單號、會員編號、遮過數字的暱稱與該店 LINE 名字，不提供電話、姓名等個資。同一個暱稱可能是好幾位不同會員；要找人發 LINE 請改用 find_members。",
     inputSchema: {
       type: "object",
       properties: {
@@ -360,7 +376,7 @@ const WRITE_TOOLS = [
       properties: {
         store_id: { type: "integer", description: "用哪一家店的官方帳號發（只有一家店可省略）" },
         order_nos: { type: "array", maxItems: 30, items: { type: "string" }, description: "訂單號" },
-        member_nos: { type: "array", maxItems: 30, items: { type: "string" }, description: "會員編號" },
+        member_nos: { type: "array", maxItems: 30, items: { type: "string" }, description: "會員編號（find_members 取得）" },
         message: { type: "string", minLength: 1, maxLength: 2000, description: "要發的內容" },
         confirm: { type: "boolean", description: "店長已同意 → true 才會真的發；不帶只預覽" },
       },
@@ -376,7 +392,7 @@ const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.name));
 
 const INSTRUCTIONS =
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
-  "其他都只能查；會寫入或發訊息的都要店長明確同意才呼叫。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。" +
+  "其他都只能查；會寫入或發訊息的都要店長明確同意才呼叫。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
   "資料是繁體中文，時間都是台北時間。" +
   "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有遮過數字的暱稱、會員編號與訂單號；不提供也不要嘗試取得客人的電話、姓名、地址等個資。" +
   "金額是商品金額（已扣品項折扣、未扣整單折扣與運費）；系統沒有記錄收款。";
