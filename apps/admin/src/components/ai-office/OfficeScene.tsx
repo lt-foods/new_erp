@@ -132,7 +132,7 @@ function textPlane(text: string, w: number, h: number, bg: string, fg: string) {
   return new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex }));
 }
 
-function buildRoom(scene: THREE.Scene, cx: number, kind: "store" | "warehouse") {
+function buildRoom(scene: THREE.Object3D, cx: number, kind: "store" | "warehouse") {
   const g = new THREE.Group();
   const floor = new THREE.Mesh(
     new THREE.BoxGeometry(ROOM_W, 0.2, ROOM_D),
@@ -153,7 +153,9 @@ function buildRoom(scene: THREE.Scene, cx: number, kind: "store" | "warehouse") 
   const wallC = kind === "store" ? "#f6e7d0" : "#c9ced3";
   g.add(box(ROOM_W, 2.4, 0.2, wallC, cx, 1.2, -ROOM_D / 2)); // 後牆
   const sideX = kind === "store" ? cx - ROOM_W / 2 : cx + ROOM_W / 2;
-  g.add(box(0.2, 2.4, ROOM_D, wallC, sideX, 1.2, 0)); // 外側牆
+  const side = box(0.2, 2.4, ROOM_D, wallC, sideX, 1.2, 0); // 外側牆
+  side.userData.outerWall = kind;
+  g.add(side);
 
   const sign = textPlane(kind === "store" ? "🛒 商店" : "📦 倉庫", 3.2, 0.8, kind === "store" ? "#e76f51" : "#264653", "#fff");
   sign.position.set(cx, 2.95, -ROOM_D / 2);
@@ -393,7 +395,7 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const stateRef = useRef<{
-    scene: THREE.Scene;
+    scene: THREE.Object3D;
     chars: Map<number, Char>;
     seenEvent: number;
   } | null>(null);
@@ -431,33 +433,81 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
     sun.position.set(8, 16, 10);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
-    Object.assign(sun.shadow.camera, { left: -16, right: 16, top: 12, bottom: -12 });
+    Object.assign(sun.shadow.camera, { left: -18, right: 18, top: 18, bottom: -18 });
     scene.add(sun);
 
-    buildRoom(scene, STORE_X, "store");
-    buildRoom(scene, WH_X, "warehouse");
+    // 所有東西掛在 world 底下：直式畫面（手機）把整個辦公室轉 90°，商店 / 倉庫改成上下排
+    const world = new THREE.Group();
+    scene.add(world);
+    buildRoom(world, STORE_X, "store");
+    buildRoom(world, WH_X, "warehouse");
     // 中間隔間牆（留門口）
-    scene.add(box(0.25, 2.4, 3.6, "#d8dde2", 0, 1.2, -ROOM_D / 2 + 1.8));
-    scene.add(box(0.25, 2.4, 3.6, "#d8dde2", 0, 1.2, ROOM_D / 2 - 1.8));
+    world.add(box(0.25, 2.4, 3.6, "#d8dde2", 0, 1.2, -ROOM_D / 2 + 1.8));
+    world.add(box(0.25, 2.4, 3.6, "#d8dde2", 0, 1.2, ROOM_D / 2 - 1.8));
 
     const chars = new Map<number, Char>();
-    stateRef.current = { scene, chars, seenEvent: 0 };
+    stateRef.current = { scene: world, chars, seenEvent: 0 };
 
+    // 依畫面比例把整個辦公室剛好放進鏡頭
+    const corners: THREE.Vector3[] = [];
+    for (const x of [-ROOM_W - 0.5, ROOM_W + 0.5])
+      for (const y of [0, 3.3])
+        for (const z of [-ROOM_D / 2, ROOM_D / 2]) corners.push(new THREE.Vector3(x, y, z));
+    const v = new THREE.Vector3();
     const resize = () => {
       const w = wrap.clientWidth;
       const h = wrap.clientHeight;
+      if (!w || !h) return;
       renderer.setSize(w, h);
       const aspect = w / h;
-      const view = 9.5;
-      camera.left = -view * aspect;
-      camera.right = view * aspect;
-      camera.top = view;
-      camera.bottom = -view;
+      // 直式：轉 -90° → 商店在上、倉庫在下，鏡頭改從正前方看；倉庫外牆會擋在最前面，直式時拿掉
+      const portrait = aspect < 0.9;
+      world.rotation.y = portrait ? -Math.PI / 2 : 0;
+      world.traverse((o) => {
+        if (o.userData.outerWall === "warehouse") o.visible = !portrait;
+      });
+      world.updateMatrixWorld(true);
+      if (portrait) camera.position.set(3, 22, 14);
+      else camera.position.set(14, 18, 20);
+      camera.lookAt(0, 0, 0);
+      controls.target.set(0, 0, 0);
+      camera.zoom = 1;
+      camera.updateMatrixWorld(true);
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      for (const c of corners) {
+        v.copy(c).applyMatrix4(world.matrixWorld).applyMatrix4(camera.matrixWorldInverse);
+        x0 = Math.min(x0, v.x); x1 = Math.max(x1, v.x); y0 = Math.min(y0, v.y); y1 = Math.max(y1, v.y);
+      }
+      const pad = 0.4;
+      let W = x1 - x0 + pad * 2;
+      let H = y1 - y0 + pad * 2;
+      if (W / H < aspect) W = H * aspect;
+      else H = W / aspect;
+      const cx = (x0 + x1) / 2;
+      const cy = (y0 + y1) / 2;
+      camera.left = cx - W / 2;
+      camera.right = cx + W / 2;
+      camera.top = cy + H / 2;
+      camera.bottom = cy - H / 2;
       camera.updateProjectionMatrix();
     };
     resize();
     const ro = new ResizeObserver(resize);
     ro.observe(wrap);
+
+    // 區域名牌（HTML，轉向後照樣看得到）
+    const zoneTags = (
+      [
+        ["🛒 商店", new THREE.Vector3(STORE_X, 2.6, -ROOM_D / 2), "bg-orange-500"],
+        ["📦 倉庫", new THREE.Vector3(WH_X, 2.6, -ROOM_D / 2), "bg-slate-700"],
+      ] as const
+    ).map(([text, at, bg]) => {
+      const el = document.createElement("div");
+      el.className = `pointer-events-none absolute left-0 top-0 rounded-md ${bg} px-2.5 py-1 text-xs font-bold text-white shadow`;
+      el.textContent = text;
+      overlay.appendChild(el);
+      return { el, at };
+    });
 
     const clock = new THREE.Clock();
     const tmp = new THREE.Vector3();
@@ -500,7 +550,9 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
         }
 
         // 名牌與對話框
-        tmp.set(pos.x, (c.group.userData.headTop as number) + c.body.position.y, pos.z).project(camera);
+        c.group.getWorldPosition(tmp);
+        tmp.y += (c.group.userData.headTop as number) + c.body.position.y;
+        tmp.project(camera);
         const sx = (tmp.x * 0.5 + 0.5) * w;
         const sy = (-tmp.y * 0.5 + 0.5) * h;
         c.label.style.transform = `translate(${sx}px, ${sy}px) translate(-50%, 0)`;
@@ -512,6 +564,11 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
         c.bubble.style.opacity = showing ? "1" : "0";
         c.bubble.style.transform = `translate(${sx}px, ${sy - 8}px) translate(-50%, -100%) scale(${showing ? 1 : 0.85})`;
       });
+
+      for (const z of zoneTags) {
+        tmp.copy(z.at).applyMatrix4(world.matrixWorld).project(camera);
+        z.el.style.transform = `translate(${(tmp.x * 0.5 + 0.5) * w}px, ${(-tmp.y * 0.5 + 0.5) * h}px) translate(-50%, -50%)`;
+      }
 
       controls.update();
       renderer.render(scene, camera);
