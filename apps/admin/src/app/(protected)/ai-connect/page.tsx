@@ -106,7 +106,7 @@ export default function AiConnectPage() {
   return (
     <div className="mx-auto max-w-3xl space-y-6 p-4 md:p-6">
       <div className="space-y-1">
-        <h1 className="text-xl font-semibold">AI 助理連接</h1>
+        <h1 className="text-xl font-semibold">AI 助理連接（團購 ERP 助理）</h1>
         <p className="text-sm text-zinc-600 dark:text-zinc-400">
           把 ERP 接到你的 AI 助理，直接問「今天有誰還沒來拿」「這張單為什麼不能取」。助理只能查；唯一會寫入的是你同意後把總倉多派的貨發到互助板。看不到客人電話。
         </p>
@@ -124,7 +124,7 @@ export default function AiConnectPage() {
             <h2 className="font-medium">Claude／Claude Duet</h2>
             <ol className="list-decimal space-y-1 pl-5 text-sm text-zinc-700 dark:text-zinc-300">
               <li>在 Claude 打開「設定 → 連接器 → 新增自訂連接器」。</li>
-              <li>名稱填「團購 ERP」，網址貼下面這串。</li>
+              <li>名稱填「團購 ERP 助理」，網址貼下面這串。</li>
               <li>按「連接」，會跳回這個後台，登入後按「允許」就完成。</li>
             </ol>
             <CopyBox value={CONNECTOR_URL} />

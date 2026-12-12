@@ -24,7 +24,7 @@ const ADMIN_URL = (Deno.env.get("MCP_ADMIN_URL") ?? "https://new-erp-admin.verce
 const BASE = `${SUPABASE_URL.replace(/\/+$/, "")}/functions/v1/mcp`;
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const SERVER_INFO = { name: "new-erp", title: "團購 ERP（店主助理）", version: "1.0.0" };
+const SERVER_INFO = { name: "new-erp", title: "團購 ERP 助理", version: "1.0.0" };
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -188,7 +188,7 @@ const ALL_TOOLS = [...TOOLS, ...WRITE_TOOLS];
 const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.name));
 
 const INSTRUCTIONS =
-  "這是團購 ERP 的店主助理工具。除了 post_aid_surplus（店長同意後把多派的貨發到互助板），其他都只能查。" +
+  "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（店長同意後把多派的貨發到互助板），其他都只能查。" +
   "資料是繁體中文，時間都是台北時間。" +
   "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有暱稱與訂單號，沒有電話。" +
   "金額是商品金額（已扣品項折扣、未扣整單折扣與運費）；系統沒有記錄收款。";
