@@ -254,7 +254,7 @@ const TOOLS = [
   {
     name: "find_customer_orders",
     title: "找客人的單",
-    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。只回訂單號、會員編號與遮過數字的暱稱，不提供電話、姓名等個資。",
+    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。只回訂單號、會員編號、遮過數字的暱稱與該店 LINE 名字，不提供電話、姓名等個資。同一個暱稱可能是好幾位不同會員，發 LINE 前要用 members 的 line_name 跟店長確認是哪一位，再用 member_no 發。",
     inputSchema: {
       type: "object",
       properties: {
@@ -330,7 +330,7 @@ const WRITE_TOOLS = [
     description:
       "用這家店自己的 LINE 官方帳號通知客人「貨到了，可以來取」。只能發已到貨（ready / 部分取貨）的單；" +
       "12 小時內通知過、客人設不通知、客人沒加這家店官方帳號好友的會自動跳過。" +
-      "兩步：先不帶 confirm 呼叫，回傳要發的對象與內容（不會發）；給店長看、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
+      "兩步：先不帶 confirm 呼叫，回傳要發的對象、每位的 LINE 名字（line_name）與內容（不會發）；給店長核對 LINE 名字、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
       "message 選填（≤2000 字），可用 {name}（客人暱稱）、{items}（未取品項）、{store}（店名）；不給用預設到貨通知。",
     inputSchema: {
       type: "object",
@@ -353,7 +353,7 @@ const WRITE_TOOLS = [
     description:
       "用這家店自己的 LINE 官方帳號發任意訊息給客人（活動、補貨到了、提醒…）。要聯絡客人一律用這支或 notify_pickup，不要用其他管道發 LINE。" +
       "收件人用訂單號（order_nos，必須是這家店的單）或會員編號（member_nos），一次最多 30 位；只發得到有加這家店官方帳號好友的客人。" +
-      "兩步：先不帶 confirm 呼叫，回傳要發的對象與內容（不會發）；給店長看、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
+      "兩步：先不帶 confirm 呼叫，回傳要發的對象、每位的 LINE 名字（line_name）與內容（不會發）；給店長核對 LINE 名字、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
       "message 必填（≤2000 字），可用 {name}（客人暱稱）、{items}（該單未取品項，只有給訂單號時有）、{store}（店名）。會用掉官方帳號的推播額度。",
     inputSchema: {
       type: "object",
@@ -554,7 +554,7 @@ async function resolveOaToken(tenantId: string, storeId: number): Promise<{ toke
 }
 
 type LineTarget = {
-  target: string; order_id: number | null; member_id: number; customer: string | null; text: string;
+  target: string; order_id: number | null; member_id: number; customer: string | null; line_name: string | null; text: string;
 };
 
 // 客人的 LINE user ID 不經過 DB 函式回傳（20261212000060：MCP 不給客人個資），在這裡用 service role 查。
@@ -592,10 +592,10 @@ async function sendLine(token: string, kind: "pickup" | "message", args: Record<
     return {
       preview: true,
       from: `${prep.store} 的 LINE 官方帳號`,
-      will_send: targets.map((t) => ({ target: t.target, customer: t.customer, text: t.text })),
+      will_send: targets.map((t) => ({ target: t.target, customer: t.customer, line_name: t.line_name, text: t.text })),
       skipped,
       note: targets.length
-        ? "還沒發。把 will_send 的對象與內容給店長看，店長明確同意後，用同樣的參數加 confirm: true 再呼叫一次。"
+        ? "還沒發。把 will_send 的對象（特別是 line_name：實際會收到的 LINE 名字）與內容給店長看，店長確認是對的人、明確同意後，用同樣的參數加 confirm: true 再呼叫一次。"
         : "沒有可以發的對象。",
     };
   }
