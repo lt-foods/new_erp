@@ -293,7 +293,8 @@ const WRITE_TOOLS = [
     name: "post_aid_surplus",
     title: "把多派的貨發到互助",
     description:
-      "把今天總倉多派的貨發到互助交流板，讓別家店認領。只能發今天的、數量不能超過 list_aid_surplus 的 can_post。" +
+      "把總倉多派的貨發到互助交流板，讓別家店認領。數量不能超過 list_aid_surplus 的 can_post；" +
+      "list_aid_surplus 查的是哪一天，這裡的 date 就要帶同一天（預設今天，最多回溯 3 天）。" +
       "⚠ 呼叫前一定要先把要發的品項與數量列給店長看，店長明確同意後才呼叫；店長沒說好就不要呼叫。",
     inputSchema: {
       type: "object",
@@ -313,6 +314,7 @@ const WRITE_TOOLS = [
           },
         },
         expires_days: { type: "integer", minimum: 1, maximum: 14, description: "貼文幾天後下架（預設 3）" },
+        date: { type: "string", format: "date", description: "多派是哪一天到的貨（YYYY-MM-DD），要跟 list_aid_surplus 的 date 一樣；預設今天" },
       },
       required: ["store_id", "items"],
     },
