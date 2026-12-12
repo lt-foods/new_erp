@@ -1,0 +1,335 @@
+// mcp — AI 助理連接器（Model Context Protocol，Streamable HTTP，無狀態）
+//
+// 讓店主在 Claude（含 Claude Duet）/ Meta Muse 等助理裡直接查 ERP。只讀。
+//
+// 路由（全部掛在 https://<ref>.supabase.co/functions/v1/mcp 底下）：
+//   POST /                                        MCP JSON-RPC（initialize / tools/list / tools/call / ping）
+//   GET  /.well-known/oauth-protected-resource    RFC 9728
+//   GET  /.well-known/oauth-authorization-server  RFC 8414
+//   GET  /.well-known/openid-configuration        同上（issuer 有路徑時，MCP 客戶端會用「路徑後接」這一支找）
+//   POST /register                                RFC 7591 動態註冊
+//   GET  /authorize                               轉去 admin 的 /oauth/authorize 讓店主登入、按允許
+//   POST /token                                   authorization_code（PKCE S256）/ refresh_token
+//
+// 憑證兩種：OAuth 發的 nerp_at_…，或店主在 admin「AI 助理連接」自己產生的 nerp_key_…。
+// 驗證、門市範圍、查詢全部在 DB（20261212000000_mcp_connector.sql 的 SECURITY DEFINER RPC），
+// 這支只用 anon key 轉送，不碰 service role。
+//
+// 讀的環境值：SUPABASE_URL / SUPABASE_ANON_KEY（平台內建）、MCP_ADMIN_URL（選填，預設正式 admin 網址）。
+
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
+const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+const ADMIN_URL = (Deno.env.get("MCP_ADMIN_URL") ?? "https://new-erp-admin.vercel.app").replace(/\/+$/, "");
+const BASE = `${SUPABASE_URL.replace(/\/+$/, "")}/functions/v1/mcp`;
+
+const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const SERVER_INFO = { name: "new-erp", title: "團購 ERP（店主助理）", version: "1.0.0" };
+
+const CORS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, content-type, mcp-protocol-version, mcp-session-id, last-event-id, x-client-info, apikey",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS, DELETE",
+  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+};
+
+function json(body: unknown, status = 200, extra: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store", ...extra },
+  });
+}
+
+async function rpc(fn: string, args: Record<string, unknown>): Promise<unknown> {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+    method: "POST",
+    headers: { apikey: ANON_KEY, Authorization: `Bearer ${ANON_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify(args),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`rpc ${fn} ${res.status}: ${text.slice(0, 300)}`);
+  return text ? JSON.parse(text) : null;
+}
+
+// ------------------------------------------------------------------ 工具定義 --
+const STORE_ID = {
+  type: "integer",
+  description: "門市 ID（選填）。不給就是你帳號能看的全部門市。可用 list_my_stores 查。",
+};
+
+const TOOLS = [
+  {
+    name: "list_my_stores",
+    title: "我的門市",
+    description: "列出這個帳號能看的門市（store_id、店名）。其他工具的 store_id 從這裡拿。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "get_today_briefing",
+    title: "今日總覽",
+    description:
+      "店主的今日重點：今天截單的團、今天新單數、待取訂單數與金額、放超過 3 天未取的單數、" +
+      "還沒收貨的調撥單數、今天已取貨金額。早上第一個問題或「今天怎麼樣」都先用這支。",
+    inputSchema: { type: "object", properties: { store_id: STORE_ID } },
+  },
+  {
+    name: "list_pending_pickups",
+    title: "未取清單",
+    description:
+      "貨已到店、客人還沒取的訂單，最久的排前面。每筆有訂單號、客人暱稱、已等幾天、未取品項與金額、已通知幾次。" +
+      "問「誰還沒來拿」「放超過 N 天的」用這支。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        older_than_days: { type: "integer", minimum: 0, description: "只列等超過幾天的（預設 0 = 全部）" },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "最多回幾筆（預設 50）" },
+      },
+    },
+  },
+  {
+    name: "get_order",
+    title: "查一張訂單",
+    description:
+      "用訂單號查一張單：狀態、每個品項的數量金額、是否斷貨 / 待補貨、現在能不能取貨（與取貨頁同一套判定）、店裡庫存。" +
+      "店員說「這張單為什麼不能取」時用這支。",
+    inputSchema: {
+      type: "object",
+      properties: { order_no: { type: "string", description: "訂單號，例如 GRP-20261113-026-0012" } },
+      required: ["order_no"],
+    },
+  },
+  {
+    name: "list_campaigns",
+    title: "團購列表",
+    description: "開團中的團與本店目前的單數 / 件數 / 金額。filter：open（預設）、closing_today、closing_soon（48 小時內截單）、arriving（3 天內預計到貨）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        filter: { type: "string", enum: ["open", "closing_today", "closing_soon", "arriving"] },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "最多回幾團（預設 30）" },
+      },
+    },
+  },
+  {
+    name: "list_incoming_transfers",
+    title: "在途到貨",
+    description: "已出貨、本店還沒按收貨的調撥單（總倉出貨、店對店），含品項與數量。問「今天會到什麼」用這支。",
+    inputSchema: { type: "object", properties: { store_id: STORE_ID } },
+  },
+  {
+    name: "sales_summary",
+    title: "每日業績",
+    description:
+      "依日期列出新單數、下單金額、當天客人實際取走的金額（預設最近 7 天，最多 93 天）。" +
+      "系統沒有記錄收款，取走金額不等於實收現金。比較本週 / 上週時呼叫兩次。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        date_from: { type: "string", format: "date", description: "YYYY-MM-DD（台北時間）" },
+        date_to: { type: "string", format: "date", description: "YYYY-MM-DD，預設今天" },
+      },
+    },
+  },
+].map((t) => ({ ...t, annotations: { readOnlyHint: true, openWorldHint: false } }));
+
+const TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
+
+const INSTRUCTIONS =
+  "這是團購 ERP 的店主助理工具，只能查、不能改。資料是繁體中文，時間都是台北時間。" +
+  "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有暱稱與訂單號，沒有電話。" +
+  "金額是商品金額（已扣品項折扣、未扣整單折扣與運費）；系統沒有記錄收款。";
+
+// ----------------------------------------------------------------- MCP 本體 --
+type RpcMsg = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
+
+function rpcResult(id: RpcMsg["id"], result: unknown) {
+  return { jsonrpc: "2.0", id, result };
+}
+function rpcError(id: RpcMsg["id"], code: number, message: string) {
+  return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
+}
+
+function unauthorized(desc: string) {
+  return json({ error: "invalid_token", error_description: desc }, 401, {
+    // header 只能放 ASCII（中文會讓 Response 建構直接丟例外 → 500），說明文字只放 body
+    "WWW-Authenticate":
+      `Bearer error="invalid_token", ` +
+      `resource_metadata="${BASE}/.well-known/oauth-protected-resource"`,
+  });
+}
+
+async function handleMcp(req: Request): Promise<Response> {
+  const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+  if (!token) return unauthorized("缺少憑證");
+
+  let msg: RpcMsg;
+  try {
+    msg = await req.json();
+  } catch {
+    return json(rpcError(null, -32700, "Parse error"), 400);
+  }
+  if (Array.isArray(msg) || typeof msg !== "object" || msg === null) {
+    return json(rpcError(null, -32600, "Invalid Request"), 400);
+  }
+
+  const isNotification = msg.id === undefined;
+  const method = msg.method ?? "";
+
+  // tools/call 的驗證在 mcp_call 裡一起做（省一趟）；其他方法先問一次憑證還能不能用，
+  // 不能用就回 401，客戶端才會去 refresh / 重新登入。
+  if (method !== "tools/call") {
+    const ok = await rpc("mcp_check_token", { p_token: token });
+    if (ok !== true) return unauthorized("憑證無效或已撤銷");
+  }
+
+  if (isNotification) return new Response(null, { status: 202, headers: CORS });
+
+  switch (method) {
+    case "initialize": {
+      const asked = String(msg.params?.protocolVersion ?? "");
+      const version = PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0];
+      return json(rpcResult(msg.id, {
+        protocolVersion: version,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: SERVER_INFO,
+        instructions: INSTRUCTIONS,
+      }));
+    }
+    case "ping":
+      return json(rpcResult(msg.id, {}));
+    case "tools/list":
+      return json(rpcResult(msg.id, { tools: TOOLS }));
+    case "tools/call": {
+      const name = String(msg.params?.name ?? "");
+      const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+      if (!TOOL_NAMES.has(name)) return json(rpcError(msg.id, -32602, `Unknown tool: ${name}`));
+      const result = await rpc("mcp_call", { p_token: token, p_tool: name, p_args: args }) as
+        Record<string, unknown> | null;
+      if (result && result.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+      const isError = !!result && typeof result.error === "string";
+      return json(rpcResult(msg.id, {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        structuredContent: result ?? {},
+        isError,
+      }));
+    }
+    default:
+      return json(rpcError(msg.id, -32601, `Method not found: ${method}`));
+  }
+}
+
+// --------------------------------------------------------------- OAuth 2.1 --
+function asMetadata() {
+  return {
+    issuer: BASE,
+    authorization_endpoint: `${BASE}/authorize`,
+    token_endpoint: `${BASE}/token`,
+    registration_endpoint: `${BASE}/register`,
+    response_types_supported: ["code"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none"],
+    scopes_supported: ["erp.read"],
+    subject_types_supported: ["public"],
+  };
+}
+
+async function handleRegister(req: Request): Promise<Response> {
+  const body = await req.json().catch(() => null) as Record<string, unknown> | null;
+  const uris = Array.isArray(body?.redirect_uris) ? (body!.redirect_uris as unknown[]).map(String) : [];
+  const r = await rpc("mcp_oauth_register", {
+    p_client_name: String(body?.client_name ?? ""),
+    p_redirect_uris: uris,
+  }) as Record<string, unknown>;
+  if (r?.error) {
+    return json({ error: r.error, error_description: "redirect_uris 必須是 https 或本機網址" }, 400);
+  }
+  return json({
+    ...r,
+    client_id_issued_at: Math.floor(Date.now() / 1000),
+    token_endpoint_auth_method: "none",
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+  }, 201);
+}
+
+function handleAuthorize(url: URL): Response {
+  const p = url.searchParams;
+  const redirect = p.get("redirect_uri") ?? "";
+  if (p.get("response_type") !== "code" || !p.get("client_id") || !redirect) {
+    return json({ error: "invalid_request", error_description: "缺少 response_type=code / client_id / redirect_uri" }, 400);
+  }
+  if (!p.get("code_challenge") || (p.get("code_challenge_method") ?? "") !== "S256") {
+    // redirect_uri 還沒驗過，不能把錯誤導回去，直接回 400
+    return json({ error: "invalid_request", error_description: "需要 PKCE（code_challenge_method=S256）" }, 400);
+  }
+  const next = new URL(`${ADMIN_URL}/oauth/authorize`);
+  for (const k of ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "scope", "resource"]) {
+    const v = p.get(k);
+    if (v !== null) next.searchParams.set(k, v);
+  }
+  return new Response(null, { status: 302, headers: { ...CORS, Location: next.toString() } });
+}
+
+async function handleToken(req: Request): Promise<Response> {
+  const ct = req.headers.get("content-type") ?? "";
+  let f: URLSearchParams;
+  if (ct.includes("application/json")) {
+    const b = await req.json().catch(() => ({})) as Record<string, string>;
+    f = new URLSearchParams(b);
+  } else {
+    f = new URLSearchParams(await req.text());
+  }
+  const r = await rpc("mcp_oauth_token", {
+    p_grant_type: f.get("grant_type") ?? "",
+    p_client_id: f.get("client_id") ?? "",
+    p_code: f.get("code"),
+    p_redirect_uri: f.get("redirect_uri"),
+    p_code_verifier: f.get("code_verifier"),
+    p_refresh_token: f.get("refresh_token"),
+  }) as Record<string, unknown>;
+  if (r?.error) return json(r, 400, { Pragma: "no-cache" });
+  return json({ ...r, scope: "erp.read" }, 200, { Pragma: "no-cache" });
+}
+
+// ------------------------------------------------------------------- 入口 ---
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+
+  const url = new URL(req.url);
+  // 平台給的 pathname 是 /mcp/...（或 /functions/v1/mcp/...），只留函式後面那段
+  const path = url.pathname.replace(/^.*?\/mcp(?=\/|$)/, "").replace(/\/+$/, "") || "/";
+
+  try {
+    if (req.method === "GET" && path.startsWith("/.well-known/oauth-protected-resource")) {
+      return json({
+        resource: BASE,
+        authorization_servers: [BASE],
+        bearer_methods_supported: ["header"],
+        scopes_supported: ["erp.read"],
+        resource_name: SERVER_INFO.title,
+      });
+    }
+    if (req.method === "GET" &&
+        (path.startsWith("/.well-known/oauth-authorization-server") || path.startsWith("/.well-known/openid-configuration"))) {
+      return json(asMetadata());
+    }
+    if (path === "/register" && req.method === "POST") return await handleRegister(req);
+    if (path === "/authorize" && req.method === "GET") return handleAuthorize(url);
+    if (path === "/token" && req.method === "POST") return await handleToken(req);
+
+    if (path === "/") {
+      if (req.method === "POST") return await handleMcp(req);
+      if (req.method === "DELETE") return new Response(null, { status: 204, headers: CORS });
+      // 無狀態伺服器：不開 SSE 串流
+      return new Response("Method Not Allowed", { status: 405, headers: { ...CORS, Allow: "POST" } });
+    }
+    return json({ error: "not_found" }, 404);
+  } catch (e) {
+    console.error("mcp error", e);
+    return json(rpcError(null, -32603, "伺服器暫時有問題，請稍後再試"), 500);
+  }
+});

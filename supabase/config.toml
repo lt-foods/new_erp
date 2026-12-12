@@ -416,6 +416,10 @@ verify_jwt = false
 [functions.liff-api]
 verify_jwt = false
 
+# AI 助理連接器（MCP）：憑證是自家的 nerp_at_ / nerp_key_，由 DB 的 mcp_call 自己驗
+[functions.mcp]
+verify_jwt = false
+
 # liff-session 不需要 Supabase 預設 JWT 驗（我們自己驗 LINE id_token）
 [functions.liff-session]
 verify_jwt = false
