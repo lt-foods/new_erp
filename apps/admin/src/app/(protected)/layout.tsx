@@ -49,6 +49,8 @@ const NAV: NavGroup[] = [
       { href: "/wms/transfers", label: "內部調撥", match: /^\/wms\/transfers|^\/transfers\/free|^\/transfers\/dispatch|^\/transfers$|^\/transfers\/?$/ },
       { href: "/restock", label: "補貨申請", match: /^\/restock(?!\/inbox)/ },
       { href: "/inventory/mutual-aid", label: "互助交流板", match: /^\/inventory\/mutual-aid/ },
+      // AI 助理連接（MCP）：店長 / 總部都要用，不放進 BRANCH_HIDDEN_HREFS；角色擋在 DB（_mcp_user_scope）。
+      { href: "/ai-connect", label: "AI 助理連接", match: /^\/ai-connect/ },
     ],
   },
   {
