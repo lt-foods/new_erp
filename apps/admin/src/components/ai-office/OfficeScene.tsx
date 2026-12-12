@@ -1,14 +1,18 @@
 "use client";
 
-// AI 辦公室的 3D 場景（three.js）。左邊商店、右邊倉庫；每個連上 MCP 的助理是一個小人，
-// 依所屬區域在不同工作站之間走動，新動作會在頭上冒對話框。
+// AI 辦公室的 3D 場景（three.js）。左邊商店、右邊倉庫（手機直式改成上下排）；每個連上 MCP 的助理是一個小人，
+// 依所屬區域在不同工作站之間走動，做事時播對應動作，新動作在頭上冒對話框。
 //
-// 資料都從 props 來（page.tsx 每幾秒輪詢 rpc_mcp_office），這裡只負責畫。
+// 模型：public/ai-office/models（Kenney / Quaternius，全部 CC0，見 CREDITS.txt），meshopt 壓縮。
+// 資料都從 props 來（useOfficeData 每 5 秒輪詢 rpc_mcp_office），這裡只負責畫。
 // 名牌與對話框用 HTML 疊在 canvas 上（中文字比 3D 文字清楚），每一格把頭頂座標投影到螢幕。
 
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
+import { clone as cloneSkinned } from "three/examples/jsm/utils/SkeletonUtils.js";
 
 export type OfficeAgent = {
   grant_id: number;
@@ -28,6 +32,95 @@ type Props = {
   lastTool: Record<number, string>;
 };
 
+// ------------------------------------------------------------------ 模型 --
+const MODEL_BASE = "/ai-office/models/";
+let loader: GLTFLoader | null = null;
+const cache = new Map<string, Promise<GLTF>>();
+function loadModel(name: string): Promise<GLTF> {
+  if (!loader) {
+    loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
+  }
+  let p = cache.get(name);
+  if (!p) {
+    p = loader.loadAsync(`${MODEL_BASE}${name}.glb`);
+    p.catch(() => cache.delete(name));
+    cache.set(name, p);
+  }
+  return p;
+}
+
+const MINIS = [
+  "mini_male_a", "mini_female_a", "mini_male_b", "mini_female_b", "mini_male_c", "mini_female_c",
+  "mini_male_d", "mini_female_d", "mini_male_e", "mini_female_e", "mini_male_f", "mini_female_f",
+];
+const OTHER_CHARS = ["cat", "shiba", "robot_flyer", "slime_green"];
+
+/** 依助理報上來的外型挑模型 */
+function modelFor(a: OfficeAgent): string {
+  const L = a.look ?? {};
+  if (L.model && (MINIS.includes(L.model) || OTHER_CHARS.includes(L.model))) return L.model;
+  switch (L.shape) {
+    case "animal":
+      return a.grant_id % 2 ? "cat" : "shiba";
+    case "robot":
+      return "robot_flyer";
+    case "round":
+    case "blob":
+      return "slime_green";
+    default:
+      return MINIS[a.grant_id % MINIS.length];
+  }
+}
+
+type FitOpts = { height?: number; width?: number; x: number; z: number; y?: number; rotY?: number };
+
+/** 把物件縮放到指定高度（或寬度）、底部貼地、中心放在 (x, z) */
+function fit(obj: THREE.Object3D, o: FitOpts) {
+  obj.rotation.y = o.rotY ?? 0;
+  obj.updateMatrixWorld(true);
+  const b = new THREE.Box3().setFromObject(obj);
+  const size = b.getSize(new THREE.Vector3());
+  const s = o.height ? o.height / (size.y || 1) : (o.width ?? 1) / (Math.max(size.x, size.z) || 1);
+  obj.scale.multiplyScalar(s);
+  obj.updateMatrixWorld(true);
+  b.setFromObject(obj);
+  const c = b.getCenter(new THREE.Vector3());
+  obj.position.x += o.x - c.x;
+  obj.position.z += o.z - c.z;
+  obj.position.y += (o.y ?? 0) - b.min.y;
+  obj.traverse((n) => {
+    const m = n as THREE.Mesh;
+    if (m.isMesh) {
+      m.castShadow = true;
+      m.receiveShadow = true;
+      // 場景沒有環境貼圖，金屬材質會整片變黑 → 一律當成非金屬
+      const mm = m.material as THREE.MeshStandardMaterial;
+      if (mm && "metalness" in mm && mm.metalness > 0) {
+        m.material = mm.clone();
+        (m.material as THREE.MeshStandardMaterial).metalness = 0;
+      }
+    }
+  });
+  return obj;
+}
+
+function prop(parent: THREE.Object3D, name: string, o: FitOpts) {
+  void loadModel(name)
+    .then((g) => {
+      const obj = g.scene.clone(true);
+      if (name === "crate") {
+        // 原貼圖在這個打光下偏紫，改成紙箱色
+        const cardboard = mat("#c9955b");
+        obj.traverse((n) => {
+          if ((n as THREE.Mesh).isMesh) (n as THREE.Mesh).material = cardboard;
+        });
+      }
+      parent.add(fit(obj, o));
+    })
+    .catch(() => null);
+}
+
 // ------------------------------------------------------------------ 場地 --
 const ROOM_W = 12;
 const ROOM_D = 10;
@@ -38,20 +131,20 @@ type StationKey = "counter" | "line" | "shelf" | "desk" | "aid" | "lounge";
 
 const STATIONS: Record<"store" | "warehouse", Record<StationKey, [number, number]>> = {
   store: {
-    counter: [STORE_X - 2.5, 1.2],
-    line: [STORE_X + 3.6, 2.6],
-    shelf: [STORE_X - 3.4, -2.2],
-    desk: [STORE_X + 2.6, -2.4],
-    aid: [STORE_X + 0.2, -3.0],
-    lounge: [STORE_X - 0.5, 3.2],
+    counter: [STORE_X - 2.4, 1.0],
+    line: [STORE_X + 3.8, 2.4],
+    shelf: [STORE_X - 3.6, -2.6],
+    desk: [STORE_X + 2.6, -2.0],
+    aid: [STORE_X + 0.2, -3.4],
+    lounge: [STORE_X + 0.2, 2.6],
   },
   warehouse: {
-    counter: [WH_X - 3.2, 2.4],
-    line: [WH_X - 0.4, 3.0],
-    shelf: [WH_X + 2.8, -1.6],
-    desk: [WH_X - 3.0, -2.6],
-    aid: [WH_X + 0.4, -3.0],
-    lounge: [WH_X + 3.4, 3.0],
+    counter: [WH_X - 3.4, 2.2],
+    line: [WH_X - 0.6, 3.0],
+    shelf: [WH_X + 2.4, -1.4],
+    desk: [WH_X - 3.4, -2.0],
+    aid: [WH_X - 0.2, -3.4],
+    lounge: [WH_X + 3.4, 3.2],
   },
 };
 
@@ -102,8 +195,8 @@ function color(v: string | undefined, fallback: string): THREE.Color {
 
 const PALETTE = ["#f4a261", "#2a9d8f", "#e76f51", "#8ab17d", "#6d6875", "#457b9d", "#e9c46a", "#b5838d"];
 
-function mat(c: THREE.ColorRepresentation, opts: Partial<THREE.MeshStandardMaterialParameters> = {}) {
-  return new THREE.MeshStandardMaterial({ color: c, roughness: 0.8, metalness: 0.05, ...opts });
+function mat(c: THREE.ColorRepresentation) {
+  return new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, metalness: 0.02 });
 }
 
 function box(w: number, h: number, d: number, c: THREE.ColorRepresentation, x: number, y: number, z: number) {
@@ -114,7 +207,7 @@ function box(w: number, h: number, d: number, c: THREE.ColorRepresentation, x: n
   return m;
 }
 
-// 招牌用 canvas 畫字
+// 牆上的板子用 canvas 畫字
 function textPlane(text: string, w: number, h: number, bg: string, fg: string) {
   const cv = document.createElement("canvas");
   cv.width = 512;
@@ -122,8 +215,11 @@ function textPlane(text: string, w: number, h: number, bg: string, fg: string) {
   const ctx = cv.getContext("2d")!;
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.strokeStyle = "rgba(0,0,0,0.15)";
+  ctx.lineWidth = 12;
+  ctx.strokeRect(0, 0, cv.width, cv.height);
   ctx.fillStyle = fg;
-  ctx.font = `bold ${Math.round(cv.height * 0.55)}px "Noto Sans TC", "PingFang TC", sans-serif`;
+  ctx.font = `bold ${Math.round(cv.height * 0.42)}px "Noto Sans TC", "PingFang TC", sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText(text, cv.width / 2, cv.height / 2 + 4);
@@ -132,277 +228,333 @@ function textPlane(text: string, w: number, h: number, bg: string, fg: string) {
   return new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex }));
 }
 
-function buildRoom(scene: THREE.Object3D, cx: number, kind: "store" | "warehouse") {
+function buildRoom(world: THREE.Object3D, cx: number, kind: "store" | "warehouse") {
   const g = new THREE.Group();
-  const floor = new THREE.Mesh(
-    new THREE.BoxGeometry(ROOM_W, 0.2, ROOM_D),
-    mat(kind === "store" ? "#d9b48f" : "#9aa1a8"),
-  );
+  world.add(g);
+  const store = kind === "store";
+
+  // 地板：商店木地板、倉庫水泥地＋黃色走道線
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(ROOM_W, 0.2, ROOM_D), mat(store ? "#e3c29b" : "#a9b0b7"));
   floor.position.set(cx, -0.1, 0);
   floor.receiveShadow = true;
   g.add(floor);
-
-  // 地板花紋
-  const tile = kind === "store" ? "#cfa57d" : "#8d949b";
-  for (let i = -ROOM_W / 2 + 1; i < ROOM_W / 2; i += 2) {
-    const s = box(0.04, 0.01, ROOM_D, tile, cx + i, 0.005, 0);
-    s.castShadow = false;
-    g.add(s);
+  if (store) {
+    for (let i = -ROOM_W / 2 + 0.75; i < ROOM_W / 2; i += 1.5) {
+      const s = box(0.03, 0.005, ROOM_D, "#d2ae85", cx + i, 0.003, 0);
+      s.castShadow = false;
+      g.add(s);
+    }
+  } else {
+    for (const z of [-0.6, 1.4]) {
+      const s = box(ROOM_W - 1, 0.005, 0.08, "#f4c430", cx, 0.003, z);
+      s.castShadow = false;
+      g.add(s);
+    }
   }
 
-  const wallC = kind === "store" ? "#f6e7d0" : "#c9ced3";
-  g.add(box(ROOM_W, 2.4, 0.2, wallC, cx, 1.2, -ROOM_D / 2)); // 後牆
-  const sideX = kind === "store" ? cx - ROOM_W / 2 : cx + ROOM_W / 2;
-  const side = box(0.2, 2.4, ROOM_D, wallC, sideX, 1.2, 0); // 外側牆
+  const wallC = store ? "#fbf1e3" : "#d5dade";
+  const trim = store ? "#e76f51" : "#457b9d";
+  g.add(box(ROOM_W, 2.6, 0.2, wallC, cx, 1.3, -ROOM_D / 2)); // 後牆
+  g.add(box(ROOM_W, 0.25, 0.22, trim, cx, 0.12, -ROOM_D / 2 + 0.01));
+  const sideX = store ? cx - ROOM_W / 2 : cx + ROOM_W / 2;
+  const side = box(0.2, 2.6, ROOM_D, wallC, sideX, 1.3, 0); // 外側牆
   side.userData.outerWall = kind;
   g.add(side);
 
-  const sign = textPlane(kind === "store" ? "🛒 商店" : "📦 倉庫", 3.2, 0.8, kind === "store" ? "#e76f51" : "#264653", "#fff");
-  sign.position.set(cx, 2.95, -ROOM_D / 2);
-  g.add(sign);
-
   const S = STATIONS[kind];
-  if (kind === "store") {
+  const back = -ROOM_D / 2 + 0.35;
+
+  // 互助板
+  const board = textPlane("🤝 互助板", 1.8, 1.1, "#fff3b0", "#6d4c41");
+  board.position.set(S.aid[0], 1.55, -ROOM_D / 2 + 0.12);
+  g.add(board);
+
+  // LINE 手機站（落地架＋綠色手機）
+  g.add(box(0.12, 1.1, 0.12, "#555", S.line[0], 0.55, S.line[1] - 0.7));
+  g.add(box(0.42, 0.7, 0.06, "#06c755", S.line[0], 1.35, S.line[1] - 0.7));
+  const ln = textPlane("LINE", 0.34, 0.16, "#06c755", "#fff");
+  ln.position.set(S.line[0], 1.35, S.line[1] - 0.66);
+  g.add(ln);
+
+  // 共用：辦公桌＋螢幕＋鍵盤＋椅子
+  prop(g, "desk", { width: 1.8, x: S.desk[0], z: S.desk[1] - 1.0 });
+  prop(g, "computerScreen", { width: 0.7, x: S.desk[0], z: S.desk[1] - 1.15, y: 0.8 });
+  prop(g, "computerKeyboard", { width: 0.5, x: S.desk[0], z: S.desk[1] - 0.85, y: 0.8 });
+  prop(g, "chairDesk", { height: 1.0, x: S.desk[0] + 0.9, z: S.desk[1] - 0.2, rotY: Math.PI });
+
+  // 休息區：沙發＋地毯＋茶几＋盆栽
+  prop(g, "rugRound", { width: 2.6, x: S.lounge[0], z: S.lounge[1] + 0.6 });
+  prop(g, "loungeSofa", { width: 2.0, x: S.lounge[0], z: S.lounge[1] + 1.6, rotY: Math.PI });
+  prop(g, "tableCoffee", { width: 1.0, x: S.lounge[0], z: S.lounge[1] + 0.5 });
+  prop(g, "pottedPlant", { height: 1.3, x: S.lounge[0] + 1.6, z: S.lounge[1] + 1.5 });
+
+  if (store) {
     // 櫃台＋收銀機
-    g.add(box(2.6, 1, 0.9, "#8d5a3b", S.counter[0], 0.5, S.counter[1] - 0.9));
-    g.add(box(0.6, 0.35, 0.45, "#333", S.counter[0] + 0.6, 1.18, S.counter[1] - 0.9));
-    // 取貨架（袋子）
-    g.add(box(2.2, 1.6, 0.6, "#a47148", STORE_X - 4.6, 0.8, 1.8));
-    for (let i = 0; i < 4; i++) g.add(box(0.4, 0.4, 0.4, PALETTE[i], STORE_X - 5.3 + i * 0.48, 1.8, 1.8));
-    // 商品貨架
-    for (let r = 0; r < 2; r++) {
-      const x = S.shelf[0] - 1 + r * 2.2;
-      g.add(box(1.8, 1.8, 0.5, "#b07d56", x, 0.9, S.shelf[1] - 1.2));
-      for (let i = 0; i < 4; i++)
-        for (let j = 0; j < 2; j++)
-          g.add(box(0.32, 0.32, 0.32, PALETTE[(i + j + r) % PALETTE.length], x - 0.6 + i * 0.4, 0.5 + j * 0.7, S.shelf[1] - 1.05));
+    prop(g, "kitchenCabinet", { width: 1.1, x: S.counter[0] - 0.55, z: S.counter[1] - 1.0, rotY: Math.PI });
+    prop(g, "kitchenCabinet", { width: 1.1, x: S.counter[0] + 0.55, z: S.counter[1] - 1.0, rotY: Math.PI });
+    prop(g, "radio", { width: 0.45, x: S.counter[0] + 0.5, z: S.counter[1] - 1.0, y: 0.95 });
+    prop(g, "cake", { width: 0.4, x: S.counter[0] - 0.5, z: S.counter[1] - 1.0, y: 0.95 });
+    // 貨架（開放層架）＋食物
+    const foods = ["apple", "banana", "carrot", "cheese", "cookie", "donut", "watermelon", "pumpkin"];
+    for (let i = 0; i < 3; i++) {
+      const x = S.shelf[0] - 1.6 + i * 1.3;
+      prop(g, "bookcaseOpen", { height: 2.0, x, z: back });
+      for (let j = 0; j < 2; j++)
+        prop(g, foods[(i * 2 + j) % foods.length], { width: 0.35, x: x - 0.25 + j * 0.5, z: back + 0.05, y: 2.0 });
     }
-    // 冰箱
-    g.add(box(1, 2, 0.8, "#dfe7ec", STORE_X + 5.2, 1, -3.8));
-    g.add(box(0.9, 1.6, 0.02, "#a8dadc", STORE_X + 5.2, 1.1, -3.39));
+    // 蔬果攤
+    prop(g, "tableCoffee", { width: 1.4, x: S.shelf[0] - 0.2, z: S.shelf[1] + 1.4 });
+    ["watermelon", "pumpkin", "apple", "banana"].forEach((f, i) =>
+      prop(g, f, { width: 0.4, x: S.shelf[0] - 0.65 + i * 0.3, z: S.shelf[1] + 1.4, y: 0.42 }),
+    );
+    // 冰箱、燈、小盆栽、地墊
+    prop(g, "kitchenFridgeBuiltIn", { height: 2.2, x: cx + 5.2, z: back + 0.1 });
+    prop(g, "lampRoundFloor", { height: 1.6, x: cx - 5.3, z: 3.8 });
+    prop(g, "plantSmall1", { height: 0.6, x: S.counter[0] + 1.6, z: S.counter[1] - 1.0 });
+    prop(g, "rugRectangle", { width: 2.6, x: S.counter[0], z: S.counter[1] + 0.2 });
   } else {
-    // 高貨架＋紙箱
+    // 高貨架＋木箱
     for (let r = 0; r < 3; r++) {
-      const z = S.shelf[1] - 1.6 + r * 1.9;
-      g.add(box(0.15, 2.4, 1.4, "#e76f51", WH_X + 4.6, 1.2, z));
-      g.add(box(0.15, 2.4, 1.4, "#e76f51", WH_X + 3.4, 1.2, z));
+      const z = -3.2 + r * 1.7;
+      const rx = cx + 4.2;
+      for (const dx of [-0.8, 0.8]) g.add(box(0.1, 2.5, 1.2, "#e76f51", rx + dx, 1.25, z));
       for (let lv = 0; lv < 3; lv++) {
-        g.add(box(1.3, 0.06, 1.4, "#555", WH_X + 4.0, 0.3 + lv * 0.8, z));
-        g.add(box(0.5, 0.45, 0.5, "#c8a27a", WH_X + 3.75, 0.58 + lv * 0.8, z - 0.3));
-        g.add(box(0.5, 0.45, 0.5, "#b8915f", WH_X + 4.25, 0.58 + lv * 0.8, z + 0.3));
+        g.add(box(1.7, 0.06, 1.2, "#3d5a80", rx, 0.15 + lv * 0.85, z));
+        prop(g, lv === 1 ? "barrel" : "crate", { width: 0.6, x: rx - 0.35, z, y: 0.18 + lv * 0.85 });
+        prop(g, "crate", { width: 0.6, x: rx + 0.38, z, y: 0.18 + lv * 0.85 });
       }
     }
-    // 棧板
+    // 收貨台＋棧板上的箱子
+    g.add(box(2.4, 0.9, 0.9, "#6c757d", S.counter[0], 0.45, S.counter[1] - 1.0));
+    prop(g, "crate", { width: 0.6, x: S.counter[0] - 0.6, z: S.counter[1] - 1.0, y: 0.9 });
     for (let i = 0; i < 2; i++) {
-      g.add(box(1.2, 0.15, 1.2, "#8b6b4a", WH_X - 0.6 + i * 1.6, 0.08, 0.6));
-      g.add(box(1, 0.8, 1, "#c8a27a", WH_X - 0.6 + i * 1.6, 0.55, 0.6));
+      g.add(box(1.2, 0.14, 1.2, "#8b6b4a", cx - 0.2 + i * 1.6, 0.07, 0.4));
+      prop(g, "crate", { width: 0.9, x: cx - 0.2 + i * 1.6, z: 0.4, y: 0.14 });
+      prop(g, "crate", { width: 0.7, x: cx - 0.2 + i * 1.6, z: 0.4, y: 0.75 });
     }
-    // 收貨台
-    g.add(box(2.4, 0.9, 0.9, "#6c757d", S.counter[0], 0.45, S.counter[1] - 0.9));
+    prop(g, "barrels", { width: 1.2, x: cx - 5.0, z: back + 0.4 });
+    // 貨車停在門口
+    prop(g, "delivery_van", { width: 2.4, x: cx + 1.0, z: 3.9, rotY: -Math.PI / 2 });
   }
-
-  // 共用：辦公桌＋電腦
-  g.add(box(1.8, 0.8, 0.9, "#6b4f3a", S.desk[0], 0.4, S.desk[1] - 0.9));
-  g.add(box(0.8, 0.5, 0.06, "#222", S.desk[0], 1.1, S.desk[1] - 1.15));
-  g.add(box(0.76, 0.44, 0.01, "#4cc9f0", S.desk[0], 1.1, S.desk[1] - 1.11));
-  // 互助板
-  const board = textPlane("🤝 互助板", 2, 1.2, "#fff3b0", "#6d4c41");
-  board.position.set(S.aid[0], 1.4, -ROOM_D / 2 + 0.12);
-  g.add(board);
-  // LINE 手機站
-  g.add(box(0.5, 1.1, 0.5, "#555", S.line[0], 0.55, S.line[1] - 0.7));
-  g.add(box(0.36, 0.6, 0.06, "#06c755", S.line[0], 1.4, S.line[1] - 0.7));
-  // 休息區：沙發＋盆栽
-  g.add(box(1.8, 0.45, 0.8, kind === "store" ? "#e9c46a" : "#8ecae6", S.lounge[0], 0.22, S.lounge[1] + 0.9));
-  g.add(box(1.8, 0.6, 0.2, kind === "store" ? "#e0b04f" : "#7ab8d6", S.lounge[0], 0.6, S.lounge[1] + 1.25));
-  const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.2, 0.4, 12), mat("#bc6c25"));
-  pot.position.set(S.lounge[0] + 1.4, 0.2, S.lounge[1] + 1);
-  g.add(pot);
-  const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.45, 12, 10), mat("#2d6a4f"));
-  leaf.position.set(S.lounge[0] + 1.4, 0.8, S.lounge[1] + 1);
-  leaf.castShadow = true;
-  g.add(leaf);
-
-  scene.add(g);
 }
 
 // ------------------------------------------------------------------ 角色 --
 type Char = {
   agent: OfficeAgent;
   group: THREE.Group;
-  body: THREE.Object3D;
+  mixer: THREE.AnimationMixer | null;
+  actions: Record<string, THREE.AnimationAction>;
+  current: string;
+  headTop: number;
   target: THREE.Vector3;
   station: StationKey;
   workUntil: number;
   nextWander: number;
-  phase: number;
   label: HTMLDivElement;
   bubble: HTMLDivElement;
   bubbleUntil: number;
   queue: string[];
 };
 
-function buildCharacter(a: OfficeAgent): { group: THREE.Group; body: THREE.Object3D } {
-  const L = a.look ?? {};
-  const base = PALETTE[a.grant_id % PALETTE.length];
-  const skin = color(L.body_color, L.shape === "vegetable" ? "#7fb069" : L.shape === "robot" ? "#adb5bd" : "#f2d4b0");
-  const outfit = color(L.outfit_color, base);
-  const shape = L.shape ?? "human";
-
-  const group = new THREE.Group();
-  const body = new THREE.Group();
-  group.add(body);
-
-  let headY = 1.15;
-  let headR = 0.3;
-  const add = (geo: THREE.BufferGeometry, c: THREE.ColorRepresentation, x: number, y: number, z: number) => {
-    const m = new THREE.Mesh(geo, mat(c));
-    m.position.set(x, y, z);
-    m.castShadow = true;
-    body.add(m);
-    return m;
-  };
-
-  switch (shape) {
-    case "round":
-    case "blob": {
-      const b = add(new THREE.SphereGeometry(0.5, 20, 16), skin, 0, 0.5, 0);
-      if (shape === "blob") b.scale.set(1.1, 0.8, 1.1);
-      add(new THREE.CylinderGeometry(0.42, 0.45, 0.18, 20), outfit, 0, 0.32, 0);
-      headY = 0.62;
-      headR = 0.45;
-      break;
-    }
-    case "tall":
-      add(new THREE.CapsuleGeometry(0.22, 0.9, 6, 14), outfit, 0, 0.7, 0);
-      add(new THREE.SphereGeometry(0.26, 18, 14), skin, 0, 1.5, 0);
-      headY = 1.5;
-      headR = 0.26;
-      break;
-    case "robot":
-      add(new THREE.BoxGeometry(0.6, 0.7, 0.45), outfit, 0, 0.55, 0);
-      add(new THREE.BoxGeometry(0.5, 0.42, 0.42), skin, 0, 1.15, 0);
-      add(new THREE.CylinderGeometry(0.02, 0.02, 0.25, 6), "#333", 0, 1.48, 0);
-      add(new THREE.SphereGeometry(0.06, 8, 8), "#ef233c", 0, 1.62, 0);
-      headY = 1.15;
-      headR = 0.25;
-      break;
-    case "vegetable":
-    case "fruit": {
-      if (shape === "vegetable") {
-        add(new THREE.CapsuleGeometry(0.32, 0.8, 8, 16), skin, 0, 0.72, 0);
-        headY = 1.05;
-        headR = 0.32;
-      } else {
-        add(new THREE.SphereGeometry(0.5, 20, 16), skin, 0, 0.55, 0);
-        headY = 0.7;
-        headR = 0.48;
-      }
-      add(new THREE.CylinderGeometry(0.3, 0.34, 0.35, 16), outfit, 0, shape === "vegetable" ? 0.45 : 0.25, 0);
-      break;
-    }
-    case "animal":
-      add(new THREE.CapsuleGeometry(0.28, 0.45, 6, 14), outfit, 0, 0.5, 0);
-      add(new THREE.SphereGeometry(0.33, 18, 14), skin, 0, 1.12, 0);
-      add(new THREE.ConeGeometry(0.1, 0.22, 10), skin, -0.18, 1.45, 0);
-      add(new THREE.ConeGeometry(0.1, 0.22, 10), skin, 0.18, 1.45, 0);
-      headY = 1.12;
-      headR = 0.33;
-      break;
-    default: // human
-      add(new THREE.CapsuleGeometry(0.26, 0.5, 6, 14), outfit, 0, 0.52, 0);
-      add(new THREE.SphereGeometry(0.3, 18, 14), skin, 0, 1.15, 0);
+/** 動畫名稱對照：各家模型名字不一樣（Kenney 小寫、Quaternius「Armature|Walk」） */
+function pickClip(clips: THREE.AnimationClip[], ...names: string[]) {
+  for (const n of names) {
+    const re = new RegExp(`(^|\\|)${n}$`, "i");
+    const c = clips.find((x) => re.test(x.name));
+    if (c) return c;
   }
+  return null;
+}
 
-  // 眼睛（正面 +z）
-  const eyeZ = headR * 0.92;
-  add(new THREE.SphereGeometry(0.045, 8, 8), "#1b1b1b", -headR * 0.35, headY + 0.03, eyeZ);
-  add(new THREE.SphereGeometry(0.045, 8, 8), "#1b1b1b", headR * 0.35, headY + 0.03, eyeZ);
-  add(new THREE.SphereGeometry(0.04, 8, 8), "#ff8fa3", -headR * 0.55, headY - 0.08, eyeZ * 0.9).scale.set(1.3, 0.7, 0.5);
-  add(new THREE.SphereGeometry(0.04, 8, 8), "#ff8fa3", headR * 0.55, headY - 0.08, eyeZ * 0.9).scale.set(1.3, 0.7, 0.5);
+const WORK_CLIP: Record<StationKey, string[]> = {
+  counter: ["interact-right", "Yes", "Idle_Eating", "Idle"],
+  line: ["emote-yes", "Yes", "Headbutt", "Idle"],
+  shelf: ["pick-up", "Eating", "Idle_Eating", "Idle"],
+  desk: ["interact-left", "holding-both", "Dance", "Idle"],
+  aid: ["holding-both", "Yes", "Idle_2", "Idle"],
+  lounge: ["sit", "Idle_2", "Idle"],
+};
 
-  const hatC = color(L.hat_color, "#222");
-  const top = headY + headR;
+function gearMesh(g: THREE.Group, geo: THREE.BufferGeometry, c: THREE.ColorRepresentation, x: number, y: number, z: number) {
+  const m = new THREE.Mesh(geo, mat(c));
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  g.add(m);
+  return m;
+}
+
+/** 帽子：原點在頭頂，r = 頭的半寬 */
+function buildHat(L: Record<string, string>, r: number): THREE.Group {
+  const g = new THREE.Group();
+  const c = color(L.hat_color, "#222");
   switch (L.hat) {
     case "cap":
-      add(new THREE.SphereGeometry(headR * 1.02, 16, 10, 0, Math.PI * 2, 0, Math.PI / 2), hatC, 0, headY + headR * 0.1, 0);
-      add(new THREE.BoxGeometry(headR * 1.2, 0.04, headR * 0.9), hatC, 0, headY + headR * 0.12, headR * 0.8);
+      gearMesh(g, new THREE.SphereGeometry(r * 0.9, 16, 10, 0, Math.PI * 2, 0, Math.PI / 2), c, 0, -r * 0.15, 0);
+      gearMesh(g, new THREE.BoxGeometry(r * 1.1, 0.03, r * 0.8), c, 0, -r * 0.12, r * 0.8);
       break;
     case "bucket":
-      add(new THREE.CylinderGeometry(headR * 0.85, headR * 1.05, headR * 0.7, 18), hatC, 0, top - headR * 0.2, 0);
-      add(new THREE.CylinderGeometry(headR * 1.45, headR * 1.45, 0.04, 22), hatC, 0, top - headR * 0.5, 0);
+      gearMesh(g, new THREE.CylinderGeometry(r * 0.75, r * 0.95, r * 0.55, 18), c, 0, 0, 0);
+      gearMesh(g, new THREE.CylinderGeometry(r * 1.35, r * 1.35, 0.03, 22), c, 0, -r * 0.25, 0);
       break;
     case "beanie":
-      add(new THREE.SphereGeometry(headR * 1.05, 16, 10, 0, Math.PI * 2, 0, Math.PI / 2), hatC, 0, headY + headR * 0.15, 0);
-      add(new THREE.SphereGeometry(0.07, 8, 8), "#fff", 0, top + 0.12, 0);
+      gearMesh(g, new THREE.SphereGeometry(r * 0.95, 16, 10, 0, Math.PI * 2, 0, Math.PI / 2), c, 0, -r * 0.15, 0);
+      gearMesh(g, new THREE.SphereGeometry(r * 0.18, 8, 8), "#fff", 0, r * 0.8, 0);
       break;
     case "crown":
-      add(new THREE.CylinderGeometry(headR * 0.7, headR * 0.7, 0.18, 6, 1, true), color(L.hat_color, "#ffd166"), 0, top + 0.05, 0);
+      gearMesh(g, new THREE.CylinderGeometry(r * 0.6, r * 0.6, r * 0.4, 6, 1, true), color(L.hat_color, "#ffd166"), 0, r * 0.15, 0);
       break;
     case "bow":
-      add(new THREE.SphereGeometry(0.1, 10, 8), color(L.hat_color, "#ff4d6d"), -0.12, top, 0).scale.set(1.4, 0.8, 0.6);
-      add(new THREE.SphereGeometry(0.1, 10, 8), color(L.hat_color, "#ff4d6d"), 0.12, top, 0).scale.set(1.4, 0.8, 0.6);
+      gearMesh(g, new THREE.SphereGeometry(r * 0.25, 10, 8), color(L.hat_color, "#ff4d6d"), -r * 0.3, 0, 0).scale.set(1.4, 0.8, 0.6);
+      gearMesh(g, new THREE.SphereGeometry(r * 0.25, 10, 8), color(L.hat_color, "#ff4d6d"), r * 0.3, 0, 0).scale.set(1.4, 0.8, 0.6);
       break;
     case "leaf":
-      add(new THREE.ConeGeometry(0.08, 0.3, 8), color(L.hat_color, "#2d6a4f"), 0, top + 0.1, 0).rotation.z = 0.4;
+      gearMesh(g, new THREE.ConeGeometry(r * 0.2, r * 0.7, 8), color(L.hat_color, "#2d6a4f"), 0, r * 0.3, 0).rotation.z = 0.4;
       break;
     case "ears":
-      add(new THREE.SphereGeometry(0.1, 10, 8), color(L.hat_color, skin.getStyle()), -headR * 0.7, top - 0.05, 0);
-      add(new THREE.SphereGeometry(0.1, 10, 8), color(L.hat_color, skin.getStyle()), headR * 0.7, top - 0.05, 0);
+      gearMesh(g, new THREE.ConeGeometry(r * 0.25, r * 0.5, 10), color(L.hat_color, "#e9c46a"), -r * 0.6, r * 0.1, 0);
+      gearMesh(g, new THREE.ConeGeometry(r * 0.25, r * 0.5, 10), color(L.hat_color, "#e9c46a"), r * 0.6, r * 0.1, 0);
       break;
   }
+  return g;
+}
 
-  const accC = color(L.accessory_color, "#333");
-  const neckY = headY - headR * 0.95;
+/** 脖子上的配件：原點在脖子（頭的骨頭原點） */
+function buildNeck(L: Record<string, string>, r: number): THREE.Group {
+  const g = new THREE.Group();
+  const c = color(L.accessory_color, "#444");
   switch (L.accessory) {
     case "scarf":
-      add(new THREE.TorusGeometry(headR * 0.78, 0.08, 8, 20), accC, 0, neckY, 0).rotation.x = Math.PI / 2;
-      add(new THREE.BoxGeometry(0.12, 0.3, 0.06), accC, headR * 0.3, neckY - 0.18, headR * 0.7);
-      break;
-    case "glasses":
-      add(new THREE.TorusGeometry(0.07, 0.015, 6, 14), accC, -headR * 0.35, headY + 0.03, eyeZ + 0.02);
-      add(new THREE.TorusGeometry(0.07, 0.015, 6, 14), accC, headR * 0.35, headY + 0.03, eyeZ + 0.02);
+      gearMesh(g, new THREE.TorusGeometry(r * 0.6, r * 0.16, 8, 20), c, 0, 0, 0).rotation.x = Math.PI / 2;
+      gearMesh(g, new THREE.BoxGeometry(r * 0.25, r * 0.6, r * 0.12), c, r * 0.25, -r * 0.35, r * 0.55);
       break;
     case "tie":
-      add(new THREE.BoxGeometry(0.08, 0.3, 0.03), color(L.accessory_color, "#d62828"), 0, neckY - 0.22, headR * 0.85);
-      break;
-    case "headphones":
-      add(new THREE.TorusGeometry(headR * 1.05, 0.03, 6, 20, Math.PI), accC, 0, headY, 0);
-      add(new THREE.SphereGeometry(0.09, 10, 8), accC, -headR * 1.02, headY, 0);
-      add(new THREE.SphereGeometry(0.09, 10, 8), accC, headR * 1.02, headY, 0);
+      gearMesh(g, new THREE.BoxGeometry(r * 0.18, r * 0.6, 0.02), color(L.accessory_color, "#d62828"), 0, -r * 0.4, r * 0.6);
       break;
     case "apron":
-      add(new THREE.BoxGeometry(0.42, 0.45, 0.03), color(L.accessory_color, "#f1faee"), 0, 0.5, 0.3);
+      gearMesh(g, new THREE.BoxGeometry(r * 1.0, r * 1.1, 0.02), color(L.accessory_color, "#f1faee"), 0, -r * 0.9, r * 0.62);
       break;
   }
+  return g;
+}
 
-  // 腳下的影子圈（區分是誰）
+async function buildCharacter(a: OfficeAgent) {
+  const name = modelFor(a);
+  const gltf = await loadModel(name);
+  const model = cloneSkinned(gltf.scene) as THREE.Object3D;
+  const L = a.look ?? {};
+  const height = name.startsWith("mini_") ? 2.1 : name === "robot_flyer" ? 1.8 : 1.2;
+  fit(model, { height, x: 0, z: 0 });
+
+  // 史萊姆原色太暗：換成助理指定的身體色（沒指定就亮綠）
+  if (name === "slime_green") {
+    model.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh && (m.material as THREE.Material).name === "Green_Main") {
+        const mm = (m.material as THREE.MeshStandardMaterial).clone();
+        mm.color = color(L.body_color, "#6cc56a");
+        mm.roughness = 0.35;
+        m.material = mm;
+      }
+    });
+  }
+
+  // 蔬菜 / 水果身形：整隻染色（Kenney 小人是貼圖，用顏色相乘）
+  if ((L.shape === "vegetable" || L.shape === "fruit") && L.body_color) {
+    const tint = color(L.body_color, "#7fb069").lerp(new THREE.Color("#ffffff"), 0.35);
+    model.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh) {
+        const mm = (m.material as THREE.MeshStandardMaterial).clone();
+        mm.color.multiply(tint);
+        m.material = mm;
+      }
+    });
+  }
+
+  const group = new THREE.Group();
+  group.add(model);
+  group.updateMatrixWorld(true);
+  const bbox = new THREE.Box3().setFromObject(model);
+  const top = bbox.max.y;
+  const r = Math.max(0.12, Math.min(bbox.max.x - bbox.min.x, bbox.max.z - bbox.min.z) * 0.45);
+
+  // 帽子 / 配件掛在頭的骨頭上，跟著動畫動
+  let head: THREE.Object3D | null = null;
+  model.traverse((o) => {
+    if (!head && /^head$/i.test(o.name)) head = o;
+  });
+  const attach = (obj: THREE.Object3D, worldY: number) => {
+    if (!obj.children.length) return;
+    const h = head as THREE.Object3D | null;
+    if (h) {
+      const hp = h.getWorldPosition(new THREE.Vector3());
+      obj.position.copy(h.worldToLocal(new THREE.Vector3(hp.x, worldY, hp.z)));
+      obj.quaternion.copy(h.getWorldQuaternion(new THREE.Quaternion()).invert());
+      const ws = h.getWorldScale(new THREE.Vector3());
+      obj.scale.set(1 / ws.x, 1 / ws.y, 1 / ws.z);
+      h.add(obj);
+    } else {
+      obj.position.y = worldY;
+      group.add(obj);
+    }
+  };
+  attach(buildHat(L, r), top);
+  const neckY = head ? (head as THREE.Object3D).getWorldPosition(new THREE.Vector3()).y : top - r * 2;
+  attach(buildNeck(L, r), neckY);
+
+  // 腳下的色圈（區分是誰）
   const ring = new THREE.Mesh(
-    new THREE.RingGeometry(0.42, 0.5, 24),
-    new THREE.MeshBasicMaterial({ color: base, transparent: true, opacity: 0.7, side: THREE.DoubleSide }),
+    new THREE.RingGeometry(0.5, 0.62, 28),
+    new THREE.MeshBasicMaterial({ color: PALETTE[a.grant_id % PALETTE.length], transparent: true, opacity: 0.85, side: THREE.DoubleSide }),
   );
   ring.rotation.x = -Math.PI / 2;
-  ring.position.y = 0.01;
+  ring.position.y = 0.012;
   group.add(ring);
 
-  group.scale.setScalar(1.3);
-  group.userData.headTop = (top + 0.35) * 1.3;
-  return { group, body };
+  const mixer = gltf.animations.length ? new THREE.AnimationMixer(model) : null;
+  const actions: Record<string, THREE.AnimationAction> = {};
+  if (mixer) {
+    const reg = (key: string, ...names: string[]) => {
+      const c = pickClip(gltf.animations, ...names);
+      if (c) actions[key] = mixer.clipAction(c);
+    };
+    reg("idle", "idle");
+    reg("walk", "walk");
+    (Object.keys(WORK_CLIP) as StationKey[]).forEach((k) => reg(`work:${k}`, ...WORK_CLIP[k]));
+  }
+  const hasHat = !!L.hat && L.hat !== "none";
+  return { group, mixer, actions, headTop: top + (hasHat ? r * 0.9 : 0.1) };
+}
+
+function play(c: Char, key: string) {
+  const k = c.actions[key] ? key : "idle";
+  const next = c.actions[k];
+  if (!next || c.current === k) return;
+  const prev = c.actions[c.current];
+  next.reset().setEffectiveWeight(1).fadeIn(0.25).play();
+  if (prev && prev !== next) prev.fadeOut(0.25);
+  c.current = k;
+}
+
+function turnTo(c: Char, want: number, rate: number) {
+  let d = want - c.group.rotation.y;
+  d = Math.atan2(Math.sin(d), Math.cos(d));
+  c.group.rotation.y += d * Math.min(1, rate);
 }
 
 // ------------------------------------------------------------------ 元件 --
 export default function OfficeScene({ agents, events, lastTool }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
-  const stateRef = useRef<{
-    scene: THREE.Object3D;
-    chars: Map<number, Char>;
-    seenEvent: number;
-  } | null>(null);
+  const stateRef = useRef<{ world: THREE.Object3D; chars: Map<number, Char>; seenEvent: number; building: Set<number> } | null>(null);
   const lastToolRef = useRef(lastTool);
+  const agentsRef = useRef(agents);
+  const eventsRef = useRef(events);
   useEffect(() => {
     lastToolRef.current = lastTool;
-  }, [lastTool]);
+    agentsRef.current = agents;
+    eventsRef.current = events;
+  }, [lastTool, agents, events]);
 
   // 場景只建一次
   useEffect(() => {
@@ -412,27 +564,26 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
     wrap.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color("#eef2f6");
+    scene.background = new THREE.Color("#e8eef4");
 
     const camera = new THREE.OrthographicCamera(-10, 10, 10, -10, 0.1, 200);
-    camera.position.set(14, 18, 20);
-    camera.lookAt(0, 0, 0);
-
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.minZoom = 0.6;
-    controls.maxZoom = 2.5;
+    controls.maxZoom = 3;
     controls.maxPolarAngle = Math.PI / 2.4;
-    controls.target.set(0, 0, 0);
 
-    scene.add(new THREE.HemisphereLight("#ffffff", "#b9c2cc", 1.4));
-    const sun = new THREE.DirectionalLight("#ffffff", 1.6);
+    scene.add(new THREE.HemisphereLight("#ffffff", "#c9b8a6", 1.5));
+    const sun = new THREE.DirectionalLight("#fff4e0", 2.0);
     sun.position.set(8, 16, 10);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.bias = -0.0005;
     Object.assign(sun.shadow.camera, { left: -18, right: 18, top: 18, bottom: -18 });
     scene.add(sun);
 
@@ -442,11 +593,11 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
     buildRoom(world, STORE_X, "store");
     buildRoom(world, WH_X, "warehouse");
     // 中間隔間牆（留門口）
-    world.add(box(0.25, 2.4, 3.6, "#d8dde2", 0, 1.2, -ROOM_D / 2 + 1.8));
-    world.add(box(0.25, 2.4, 3.6, "#d8dde2", 0, 1.2, ROOM_D / 2 - 1.8));
+    world.add(box(0.25, 2.6, 3.6, "#e0e4e8", 0, 1.3, -ROOM_D / 2 + 1.8));
+    world.add(box(0.25, 2.6, 3.6, "#e0e4e8", 0, 1.3, ROOM_D / 2 - 1.8));
 
     const chars = new Map<number, Char>();
-    stateRef.current = { scene: world, chars, seenEvent: 0 };
+    stateRef.current = { world, chars, seenEvent: 0, building: new Set() };
 
     // 依畫面比例把整個辦公室剛好放進鏡頭
     const corners: THREE.Vector3[] = [];
@@ -498,8 +649,8 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
     // 區域名牌（HTML，轉向後照樣看得到）
     const zoneTags = (
       [
-        ["🛒 商店", new THREE.Vector3(STORE_X, 2.6, -ROOM_D / 2), "bg-orange-500"],
-        ["📦 倉庫", new THREE.Vector3(WH_X, 2.6, -ROOM_D / 2), "bg-slate-700"],
+        ["🛒 商店", new THREE.Vector3(STORE_X, 2.9, -ROOM_D / 2), "bg-orange-500"],
+        ["📦 倉庫", new THREE.Vector3(WH_X, 2.9, -ROOM_D / 2), "bg-slate-700"],
       ] as const
     ).map(([text, at, bg]) => {
       const el = document.createElement("div");
@@ -524,34 +675,28 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
         tmp.copy(c.target).sub(pos);
         tmp.y = 0;
         const dist = tmp.length();
-        c.phase += dt * (dist > 0.05 ? 10 : 3);
         if (dist > 0.05) {
-          const step = Math.min(dist, dt * 2.2);
-          pos.addScaledVector(tmp.normalize(), step);
-          c.group.rotation.y = THREE.MathUtils.lerp(c.group.rotation.y, Math.atan2(tmp.x, tmp.z), 0.2);
-          c.body.position.y = Math.abs(Math.sin(c.phase)) * 0.12;
-          c.body.rotation.z = Math.sin(c.phase) * 0.08;
+          pos.addScaledVector(tmp.normalize(), Math.min(dist, dt * 1.8));
+          turnTo(c, Math.atan2(tmp.x, tmp.z), dt * 10);
+          play(c, "walk");
         } else if (now < c.workUntil) {
-          // 工作中：面向工作站、上下點頭
-          c.group.rotation.y = THREE.MathUtils.lerp(c.group.rotation.y, Math.PI, 0.1);
-          c.body.position.y = Math.abs(Math.sin(c.phase * 2)) * 0.05;
-          c.body.rotation.z = Math.sin(c.phase * 2) * 0.05;
+          // 工作中：面向工作站
+          turnTo(c, c.station === "lounge" ? 0 : Math.PI, dt * 6);
+          play(c, `work:${c.station}`);
         } else {
-          c.body.position.y = Math.sin(c.phase) * 0.02;
-          c.body.rotation.z = 0;
+          play(c, c.station === "lounge" ? "work:lounge" : "idle");
           if (now > c.nextWander) {
             // 閒下來就在自己的區域晃晃
-            const S = STATIONS[c.agent.zone];
-            const keys = Object.keys(S) as StationKey[];
-            const k = keys[Math.floor(Math.random() * keys.length)];
-            setTarget(c, k, gid);
-            c.nextWander = now + 9000 + Math.random() * 9000;
+            const keys = Object.keys(STATIONS[c.agent.zone]) as StationKey[];
+            setTarget(c, keys[Math.floor(Math.random() * keys.length)], gid);
+            c.nextWander = now + 10000 + Math.random() * 10000;
           }
         }
+        c.mixer?.update(dt);
 
         // 名牌與對話框
         c.group.getWorldPosition(tmp);
-        tmp.y += (c.group.userData.headTop as number) + c.body.position.y;
+        tmp.y += c.headTop;
         tmp.project(camera);
         const sx = (tmp.x * 0.5 + 0.5) * w;
         const sy = (-tmp.y * 0.5 + 0.5) * h;
@@ -579,13 +724,7 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
       cancelAnimationFrame(raf);
       ro.disconnect();
       controls.dispose();
-      scene.traverse((o) => {
-        const m = o as THREE.Mesh;
-        if (m.geometry) m.geometry.dispose();
-        const mt = m.material as THREE.Material | THREE.Material[] | undefined;
-        if (Array.isArray(mt)) mt.forEach((x) => x.dispose());
-        else mt?.dispose();
-      });
+      chars.forEach((c) => c.mixer?.stopAllAction());
       renderer.dispose();
       renderer.domElement.remove();
       overlay.innerHTML = "";
@@ -604,7 +743,8 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
       const a = want.get(gid);
       // 已經不在，或外型 / 名字 / 區域變了 → 拆掉重建
       if (!a || JSON.stringify(a) !== JSON.stringify(c.agent)) {
-        st.scene.remove(c.group);
+        c.mixer?.stopAllAction();
+        st.world.remove(c.group);
         c.label.remove();
         c.bubble.remove();
         st.chars.delete(gid);
@@ -612,30 +752,43 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
     });
 
     agents.forEach((a, i) => {
-      if (st.chars.has(a.grant_id)) return;
-      const { group, body } = buildCharacter(a);
-      const label = document.createElement("div");
-      label.className =
-        "pointer-events-none absolute left-0 top-0 whitespace-nowrap rounded-full bg-white/90 px-2 py-0.5 text-[11px] font-medium text-zinc-800 shadow";
-      label.textContent = `${a.look?.emoji ? a.look.emoji + " " : ""}${a.name}`;
-      label.title = a.store;
-      const bubble = document.createElement("div");
-      bubble.className =
-        "pointer-events-none absolute left-0 top-0 max-w-[220px] rounded-2xl border border-zinc-200 bg-white px-3 py-1.5 text-xs leading-snug text-zinc-800 shadow-lg transition-[opacity,transform] duration-300";
-      bubble.style.opacity = "0";
-      overlay.appendChild(bubble);
-      overlay.appendChild(label);
+      if (st.chars.has(a.grant_id) || st.building.has(a.grant_id)) return;
+      st.building.add(a.grant_id);
+      void buildCharacter(a)
+        .then(({ group, mixer, actions, headTop }) => {
+          st.building.delete(a.grant_id);
+          if (stateRef.current !== st) return; // 場景已拆
+          const latest = agentsRef.current.find((x) => x.grant_id === a.grant_id);
+          if (!latest || JSON.stringify(latest) !== JSON.stringify(a)) return;
 
-      const st0 = stationOf(lastToolRef.current[a.grant_id]);
-      const [sx, sz] = STATIONS[a.zone][st0];
-      group.position.set(sx + ((i % 3) - 1) * 0.7, 0, sz + 0.4);
-      st.scene.add(group);
-      const c: Char = {
-        agent: a, group, body, target: group.position.clone(), station: st0,
-        workUntil: 0, nextWander: performance.now() + 4000 + Math.random() * 6000, phase: Math.random() * 6,
-        label, bubble, bubbleUntil: 0, queue: [],
-      };
-      st.chars.set(a.grant_id, c);
+          const label = document.createElement("div");
+          label.className =
+            "pointer-events-none absolute left-0 top-0 whitespace-nowrap rounded-full bg-white/90 px-2 py-0.5 text-[11px] font-medium text-zinc-800 shadow";
+          label.textContent = `${a.look?.emoji ? a.look.emoji + " " : ""}${a.name}`;
+          const bubble = document.createElement("div");
+          bubble.className =
+            "pointer-events-none absolute left-0 top-0 max-w-[220px] rounded-2xl border border-zinc-200 bg-white px-3 py-1.5 text-xs leading-snug text-zinc-800 shadow-lg transition-[opacity,transform] duration-300";
+          bubble.style.opacity = "0";
+          overlay.appendChild(bubble);
+          overlay.appendChild(label);
+
+          const st0 = stationOf(lastToolRef.current[a.grant_id]);
+          const [sx, sz] = STATIONS[a.zone][st0];
+          group.position.set(sx + ((i % 3) - 1) * 0.7, 0, sz + 0.4);
+          st.world.add(group);
+          const c: Char = {
+            agent: a, group, mixer, actions, current: "", headTop,
+            target: group.position.clone(), station: st0,
+            workUntil: 0, nextWander: performance.now() + 4000 + Math.random() * 6000,
+            label, bubble, bubbleUntil: 0, queue: [],
+          };
+          play(c, "idle");
+          st.chars.set(a.grant_id, c);
+          // 模型載入前就到的動作補上對話框
+          const pending = eventsRef.current.filter((e) => e.grant_id === a.grant_id).slice(-2);
+          pending.forEach((e) => c.queue.push(e.text));
+        })
+        .catch(() => st.building.delete(a.grant_id));
     });
   }, [agents]);
 
@@ -649,8 +802,8 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
       const c = st.chars.get(e.grant_id);
       if (!c) continue;
       setTarget(c, stationOf(e.tool), e.grant_id);
-      c.workUntil = performance.now() + 12000;
-      c.nextWander = performance.now() + 20000;
+      c.workUntil = performance.now() + 14000;
+      c.nextWander = performance.now() + 22000;
       c.queue.push(e.text);
       if (c.queue.length > 4) c.queue.splice(0, c.queue.length - 4);
     }
