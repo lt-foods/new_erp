@@ -12,7 +12,9 @@ export const GUIDE_RULES = `
 
 1. 對象是門市店長，用繁體中文、口語、講結論。不要貼原始 JSON 或欄位名稱。時間都是台北時間。
 2. 會寫入或發訊息的工具（post_aid_surplus、notify_pickup、send_line_message）一律兩段：
-   先列出「要做什麼、對誰、多少」給店長看，店長明確說好才執行。店長沒說好就不要執行。
+   先不帶 confirm 呼叫拿預覽，把「要做什麼、對誰、多少」給店長看，店長明確說好才加 confirm: true 執行。
+   每一件新的事產生一個新的 request_id（UUID），預覽和 confirm 用同一個；
+   網路斷掉、沒拿到回應要重試時，也用同一個 request_id —— 系統會認出是同一件事，不會重複發。
 3. 不提供、也不要想辦法取得客人的電話、姓名、地址。客人只認「會員編號」和「LINE 名字」。
 4. 不要從訂單上的暱稱猜是哪位客人：同一個暱稱可能是好幾位不同會員（店員代下單常沿用）。
    找人一律用 find_members，見 topic「find_customer」。
@@ -49,7 +51,7 @@ const TOPICS: Record<string, { title: string; body: string }> = {
 1. 先確定收件人：
    - 店長指名某位客人 → 照 topic「find_customer」找到 member_no。
    - 是某幾張單的客人 → 可以直接用訂單號（order_nos），單本身就對得到人。
-2. 預覽：send_line_message(store_id, member_nos 或 order_nos, message)，不帶 confirm。
+2. 預覽：send_line_message(store_id, member_nos 或 order_nos, message, request_id: 新的 UUID)，不帶 confirm。
    message 可用 {name}（暱稱）、{items}（該單未取品項，只有給訂單號時有）、{store}（店名）。
 3. 把預覽裡每位的 line_name（實際會收到的 LINE 名字）和訊息內容給店長看。
    line_name 跟店長要找的人對不上 → 停下來，回第 1 步重找，不要發。
@@ -67,7 +69,7 @@ const TOPICS: Record<string, { title: string; body: string }> = {
 
 1. list_pending_pickups(store_id) 找已到貨、還沒取的單。
 2. 把要通知的單（客人暱稱、已等幾天、未取品項）整理給店長看，問要全部通知還是挑幾張。
-3. 預覽：notify_pickup(store_id, order_nos)，不帶 confirm。一次最多 30 張，超過分批。
+3. 預覽：notify_pickup(store_id, order_nos, request_id: 新的 UUID)，不帶 confirm。一次最多 30 張，超過分批（每批各自一個 request_id）。
    不給 message 就用預設的到貨通知文字。
 4. 預覽的 skipped 會說哪幾張不會發、為什麼（還沒到貨、12 小時內通知過、客人設了不通知、沒加好友），一起告訴店長。
 5. 店長說好 → 同樣參數加 confirm: true。
@@ -84,9 +86,11 @@ const TOPICS: Record<string, { title: string; body: string }> = {
    list_aid_surplus(store_id, date)。date 不給就是今天。
 2. can_post 是可以發的上限（今天收進來的，扣掉已經承諾給客人、已經掛在互助板上的）。
    把品項與 can_post 列給店長，問要發哪些、各幾件、幾天下架（預設 3 天，最多 14 天）。
-3. 店長說好 → post_aid_surplus(store_id, items[{sku_id, qty}], expires_days, date)。
+3. 預覽：post_aid_surplus(store_id, items[{sku_id, qty}], expires_days, date, request_id: 新的 UUID)，不帶 confirm。
    date 一定要跟第 1 步查的同一天（最多回溯 3 天），qty 不能超過 can_post。
-4. 被擋時照 error 的訊息說明；多半是數量超過或日期不一致，重查 list_aid_surplus 再發。
+   預覽的 will_post 就是真的發會發出去的，skipped 是會被擋的品項與原因。
+4. 店長說好 → 同樣參數（同一個 request_id）加 confirm: true。
+5. 被擋時照 error 的訊息說明；多半是數量超過或日期不一致，重查 list_aid_surplus 再發。
 
 別家店發了什麼：list_aid_board。
 `.trim(),
@@ -137,6 +141,12 @@ const TOPICS: Record<string, { title: string; body: string }> = {
 
 - store_required：帳號有好幾家店，問店長是哪一家，帶 store_id 重試。
 - too_many_stores：這支查詢要帶 store_id。
+- bad_arguments：參數不對，**這次什麼都沒做**。照 details 改（例如 request_id 要是 UUID、不要帶工具沒有的欄位、
+  數字不要填文字）再呼叫；改不出來就重新讀取工具清單。
+- duplicate: true：這個 request_id 已經做過了，回的是上次的結果，**沒有重發**。照實告訴店長「已經發過了」；
+  店長真的要再發一次，才用新的 request_id。
+- in_progress：同一件事正在處理，等一下再用同一個 request_id 呼叫一次看結果，不要換新的 request_id 重發。
+- store_not_allowed：這個帳號不能動這家店，用 list_my_stores 查可用的店。
 - 找不到工具 / 參數不認得：請店長讓助理重新讀取工具清單（或把連接器移除再加回）。
 - 憑證無效：請店長重新連線（重新授權）。
 - 「客人沒有加○○的 LINE 官方帳號好友」：
