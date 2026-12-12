@@ -132,10 +132,13 @@ export default function AiConnectPage() {
 
           <section className="space-y-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
             <h2 className="font-medium">只能貼金鑰的助理（例如 Meta Muse）</h2>
-            <p className="text-sm text-zinc-700 dark:text-zinc-300">
-              網址一樣貼上面那串；驗證方式選「Bearer token / API key」，貼下面產生的金鑰。
-              金鑰等於你的查詢權限，不要傳給別人。
-            </p>
+            <ol className="list-decimal space-y-1 pl-5 text-sm text-zinc-700 dark:text-zinc-300">
+              <li>按下面「產生金鑰」，複製金鑰。</li>
+              <li>在 Muse 開新對話，按「複製」把下面這句整段貼過去。</li>
+              <li>Muse 跳出輸入金鑰的視窗時，貼上金鑰（不要貼在對話裡）。</li>
+            </ol>
+            <CopyBox value={`幫我建一個自訂連接器，名稱「團購 ERP 助理」，MCP 伺服器網址 ${CONNECTOR_URL} （streamable HTTP），驗證方式是 Bearer token，放在 Authorization 標頭。建好後每支工具測一次。`} />
+            <p className="text-xs text-zinc-500">金鑰等於你的查詢權限，不要傳給別人。不要把網址用瀏覽器打開，也不要只複製一半。</p>
             <div className="flex flex-wrap items-center gap-2">
               <input
                 value={label}

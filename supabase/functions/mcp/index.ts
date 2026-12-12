@@ -29,7 +29,7 @@ const SERVER_INFO = { name: "new-erp", title: "團購 ERP 助理", version: "1.0
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
-    "authorization, content-type, mcp-protocol-version, mcp-session-id, last-event-id, x-client-info, apikey",
+    "authorization, content-type, mcp-protocol-version, mcp-session-id, last-event-id, x-client-info, apikey, x-api-key, api-key, x-auth-token",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS, DELETE",
   "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
 };
@@ -212,8 +212,43 @@ function unauthorized(desc: string) {
   });
 }
 
+// 憑證可能從好幾種地方來：各家助理放金鑰的位置不一樣（2026-12-12 平鎮店用 Muse 連，
+// 金鑰沒放在 Authorization → 一律 401 卡住）。依序收：
+//   Authorization: Bearer xxx / Authorization: xxx / X-API-Key / Api-Key / ?key= / ?token=
+// 只認 nerp_ 開頭的那一段，前後多貼的空白、引號、「Bearer 」都去掉。
+function extractToken(req: Request): string {
+  const url = new URL(req.url);
+  const candidates = [
+    req.headers.get("authorization"),
+    req.headers.get("x-api-key"),
+    req.headers.get("api-key"),
+    req.headers.get("x-auth-token"),
+    url.searchParams.get("key"),
+    url.searchParams.get("token"),
+    url.searchParams.get("api_key"),
+  ];
+  for (const c of candidates) {
+    const m = (c ?? "").match(/nerp_[a-z]+_[0-9a-f]{16,}/i);
+    if (m) return m[0];
+  }
+  return "";
+}
+
+// 有人把連接器網址直接用瀏覽器打開（或貼到 LINE 被預覽）：給一段看得懂的說明，不要回 405。
+// Supabase 預設網域會把 text/html 強制改成 text/plain，所以直接寫純文字。
+const LANDING_TEXT = `團購 ERP 助理
+
+這是給 AI 助理用的連接器網址，不是用瀏覽器開的網頁。
+請把下面這串網址「整段」貼到 AI 助理的「自訂連接器」裡：
+
+__BASE__
+
+‧ Claude：設定 → 連接器 → 新增自訂連接器，貼上網址後按「連接」，登入 ERP 按「允許」。
+‧ Muse 等只能用金鑰的助理：到 ERP 後台「AI 助理連接」產生金鑰，連接時把金鑰填在驗證欄位。
+`;
+
 async function handleMcp(req: Request): Promise<Response> {
-  const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+  const token = extractToken(req);
   if (!token) return unauthorized("缺少憑證");
 
   let msg: RpcMsg;
@@ -346,13 +381,24 @@ async function handleToken(req: Request): Promise<Response> {
   return json({ ...r, scope: "erp.read" }, 200, { Pragma: "no-cache" });
 }
 
+function safeDecode(p: string): string {
+  try {
+    return decodeURIComponent(p);
+  } catch {
+    return p;
+  }
+}
+
 // ------------------------------------------------------------------- 入口 ---
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
 
   const url = new URL(req.url);
   // 平台給的 pathname 是 /mcp/...（或 /functions/v1/mcp/...），只留函式後面那段
-  const path = url.pathname.replace(/^.*?\/mcp(?=\/|$)/, "").replace(/\/+$/, "") || "/";
+  // 只留 /mcp 後面那段。⚠ 網址後面直接黏字（「…/mcp，用」）在閘道就 404 了、進不到這裡，
+  // 那種只能靠後台的「複製」鈕避免；這裡只處理 /mcp/ 之後的雜訊。
+  const rest = safeDecode(url.pathname).replace(/^.*?\/mcp/, "");
+  const path = (rest.startsWith("/") ? rest.replace(/\/+$/, "") : "") || "/";
 
   try {
     if (req.method === "GET" && path.startsWith("/.well-known/oauth-protected-resource")) {
@@ -375,7 +421,13 @@ Deno.serve(async (req) => {
     if (path === "/") {
       if (req.method === "POST") return await handleMcp(req);
       if (req.method === "DELETE") return new Response(null, { status: 204, headers: CORS });
-      // 無狀態伺服器：不開 SSE 串流
+      // 無狀態伺服器：MCP 客戶端要開 SSE 串流就回 405（規格允許）；人用瀏覽器打開就給說明頁
+      if (req.method === "GET" && !(req.headers.get("accept") ?? "").includes("text/event-stream")) {
+        return new Response(LANDING_TEXT.replace("__BASE__", BASE), {
+          status: 200,
+          headers: { ...CORS, "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
       return new Response("Method Not Allowed", { status: 405, headers: { ...CORS, Allow: "POST" } });
     }
     return json({ error: "not_found" }, 404);
