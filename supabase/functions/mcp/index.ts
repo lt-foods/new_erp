@@ -252,9 +252,25 @@ const TOOLS = [
     },
   },
   {
+    name: "find_members",
+    title: "找會員",
+    description: "直接從會員資料找人（不經訂單）：比對會員名稱、LINE 名稱、會員編號，或手機號碼末幾碼（4 碼以上純數字）。" +
+      "只找本店的會員（主門市、本店官方帳號好友或在本店下過單）。回 member_no、遮過數字的會員名稱、本店官方帳號的 LINE 名字、是否為好友；不回電話等個資。" +
+      "要發 LINE 給某位客人時先用這支找人，把 line_name 給店長確認是哪一位，再用 member_no 呼叫 send_line_message。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        keyword: { type: "string", description: "會員名稱、LINE 名稱、會員編號或手機末 4 碼以上" },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "預設 20" },
+      },
+      required: ["keyword"],
+    },
+  },
+  {
     name: "find_customer_orders",
     title: "找客人的單",
-    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。只回訂單號、會員編號與遮過數字的暱稱，不提供電話、姓名等個資。",
+    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。只回訂單號、會員編號、遮過數字的暱稱與該店 LINE 名字，不提供電話、姓名等個資。同一個暱稱可能是好幾位不同會員；要找人發 LINE 請改用 find_members。",
     inputSchema: {
       type: "object",
       properties: {
@@ -330,7 +346,7 @@ const WRITE_TOOLS = [
     description:
       "用這家店自己的 LINE 官方帳號通知客人「貨到了，可以來取」。只能發已到貨（ready / 部分取貨）的單；" +
       "12 小時內通知過、客人設不通知、客人沒加這家店官方帳號好友的會自動跳過。" +
-      "兩步：先不帶 confirm 呼叫，回傳要發的對象與內容（不會發）；給店長看、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
+      "兩步：先不帶 confirm 呼叫，回傳要發的對象、每位的 LINE 名字（line_name）與內容（不會發）；給店長核對 LINE 名字、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
       "message 選填（≤2000 字），可用 {name}（客人暱稱）、{items}（未取品項）、{store}（店名）；不給用預設到貨通知。",
     inputSchema: {
       type: "object",
@@ -353,14 +369,14 @@ const WRITE_TOOLS = [
     description:
       "用這家店自己的 LINE 官方帳號發任意訊息給客人（活動、補貨到了、提醒…）。要聯絡客人一律用這支或 notify_pickup，不要用其他管道發 LINE。" +
       "收件人用訂單號（order_nos，必須是這家店的單）或會員編號（member_nos），一次最多 30 位；只發得到有加這家店官方帳號好友的客人。" +
-      "兩步：先不帶 confirm 呼叫，回傳要發的對象與內容（不會發）；給店長看、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
+      "兩步：先不帶 confirm 呼叫，回傳要發的對象、每位的 LINE 名字（line_name）與內容（不會發）；給店長核對 LINE 名字、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
       "message 必填（≤2000 字），可用 {name}（客人暱稱）、{items}（該單未取品項，只有給訂單號時有）、{store}（店名）。會用掉官方帳號的推播額度。",
     inputSchema: {
       type: "object",
       properties: {
         store_id: { type: "integer", description: "用哪一家店的官方帳號發（只有一家店可省略）" },
         order_nos: { type: "array", maxItems: 30, items: { type: "string" }, description: "訂單號" },
-        member_nos: { type: "array", maxItems: 30, items: { type: "string" }, description: "會員編號" },
+        member_nos: { type: "array", maxItems: 30, items: { type: "string" }, description: "會員編號（find_members 取得）" },
         message: { type: "string", minLength: 1, maxLength: 2000, description: "要發的內容" },
         confirm: { type: "boolean", description: "店長已同意 → true 才會真的發；不帶只預覽" },
       },
@@ -376,7 +392,7 @@ const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.name));
 
 const INSTRUCTIONS =
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
-  "其他都只能查；會寫入或發訊息的都要店長明確同意才呼叫。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。" +
+  "其他都只能查；會寫入或發訊息的都要店長明確同意才呼叫。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
   "資料是繁體中文，時間都是台北時間。" +
   "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有遮過數字的暱稱、會員編號與訂單號；不提供也不要嘗試取得客人的電話、姓名、地址等個資。" +
   "金額是商品金額（已扣品項折扣、未扣整單折扣與運費）；系統沒有記錄收款。";
@@ -554,7 +570,7 @@ async function resolveOaToken(tenantId: string, storeId: number): Promise<{ toke
 }
 
 type LineTarget = {
-  target: string; order_id: number | null; member_id: number; customer: string | null; text: string;
+  target: string; order_id: number | null; member_id: number; customer: string | null; line_name: string | null; text: string;
 };
 
 // 客人的 LINE user ID 不經過 DB 函式回傳（20261212000060：MCP 不給客人個資），在這裡用 service role 查。
@@ -592,10 +608,10 @@ async function sendLine(token: string, kind: "pickup" | "message", args: Record<
     return {
       preview: true,
       from: `${prep.store} 的 LINE 官方帳號`,
-      will_send: targets.map((t) => ({ target: t.target, customer: t.customer, text: t.text })),
+      will_send: targets.map((t) => ({ target: t.target, customer: t.customer, line_name: t.line_name, text: t.text })),
       skipped,
       note: targets.length
-        ? "還沒發。把 will_send 的對象與內容給店長看，店長明確同意後，用同樣的參數加 confirm: true 再呼叫一次。"
+        ? "還沒發。把 will_send 的對象（特別是 line_name：實際會收到的 LINE 名字）與內容給店長看，店長確認是對的人、明確同意後，用同樣的參數加 confirm: true 再呼叫一次。"
         : "沒有可以發的對象。",
     };
   }
