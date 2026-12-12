@@ -1,6 +1,7 @@
 // mcp — AI 助理連接器（Model Context Protocol，Streamable HTTP，無狀態）
 //
-// 讓店主在 Claude（含 Claude Duet）/ Meta Muse 等助理裡直接查 ERP。只讀。
+// 讓店主在 Claude（含 Claude Duet）/ Meta Muse 等助理裡直接查 ERP。
+// 只讀，唯一例外：post_aid_surplus（店長同意後把總倉多派的貨發到互助板）。
 //
 // 路由（全部掛在 https://<ref>.supabase.co/functions/v1/mcp 底下）：
 //   POST /                                        MCP JSON-RPC（initialize / tools/list / tools/call / ping）
@@ -133,12 +134,62 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "list_aid_surplus",
+    title: "今日總倉多派",
+    description:
+      "今天從總倉收進來、扣掉已承諾給客人（以及已經掛在互助板上）之後多出來的貨，每家店一張清單。" +
+      "can_post 是可以發到互助交流板的件數。今日總覽的 aid_surplus_items > 0 時用這支看明細。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        date: { type: "string", format: "date", description: "YYYY-MM-DD，預設今天" },
+      },
+    },
+  },
 ].map((t) => ({ ...t, annotations: { readOnlyHint: true, openWorldHint: false } }));
 
-const TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
+// 會寫入的工具：一定要店長在對話裡明確說好才呼叫
+const WRITE_TOOLS = [
+  {
+    name: "post_aid_surplus",
+    title: "把多派的貨發到互助",
+    description:
+      "把今天總倉多派的貨發到互助交流板，讓別家店認領。只能發今天的、數量不能超過 list_aid_surplus 的 can_post。" +
+      "⚠ 呼叫前一定要先把要發的品項與數量列給店長看，店長明確同意後才呼叫；店長沒說好就不要呼叫。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: { type: "integer", description: "門市 ID（必填）" },
+        items: {
+          type: "array",
+          minItems: 1,
+          maxItems: 100,
+          items: {
+            type: "object",
+            properties: {
+              sku_id: { type: "integer" },
+              qty: { type: "number", exclusiveMinimum: 0 },
+            },
+            required: ["sku_id", "qty"],
+          },
+        },
+        expires_days: { type: "integer", minimum: 1, maximum: 14, description: "貼文幾天後下架（預設 3）" },
+      },
+      required: ["store_id", "items"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+];
+
+const ALL_TOOLS = [...TOOLS, ...WRITE_TOOLS];
+
+const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.name));
 
 const INSTRUCTIONS =
-  "這是團購 ERP 的店主助理工具，只能查、不能改。資料是繁體中文，時間都是台北時間。" +
+  "這是團購 ERP 的店主助理工具。除了 post_aid_surplus（店長同意後把多派的貨發到互助板），其他都只能查。" +
+  "資料是繁體中文，時間都是台北時間。" +
   "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有暱稱與訂單號，沒有電話。" +
   "金額是商品金額（已扣品項折扣、未扣整單折扣與運費）；系統沒有記錄收款。";
 
@@ -201,7 +252,7 @@ async function handleMcp(req: Request): Promise<Response> {
     case "ping":
       return json(rpcResult(msg.id, {}));
     case "tools/list":
-      return json(rpcResult(msg.id, { tools: TOOLS }));
+      return json(rpcResult(msg.id, { tools: ALL_TOOLS }));
     case "tools/call": {
       const name = String(msg.params?.name ?? "");
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;

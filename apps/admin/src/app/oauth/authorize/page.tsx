@@ -136,7 +136,7 @@ function Consent() {
         <div>帳號：{user?.email}</div>
         <div>可看門市：{allowed === null ? "…" : stores.length ? stores.join("、") : "（無）"}</div>
         <div className="text-xs text-stone-500">
-          只能查：今日總覽、未取清單、訂單、團購、到貨、每日業績。不能改任何資料，也看不到客人電話。
+          可以查：今日總覽、未取清單、訂單、團購、到貨、每日業績、總倉多派。唯一會寫入的是在你同意後把多派的貨發到互助板；其他資料都不能改，也看不到客人電話。
         </div>
         {host && <div className="text-xs text-stone-500">完成後會回到：{host}</div>}
       </div>

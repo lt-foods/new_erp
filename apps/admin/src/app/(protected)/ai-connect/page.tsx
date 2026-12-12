@@ -108,7 +108,7 @@ export default function AiConnectPage() {
       <div className="space-y-1">
         <h1 className="text-xl font-semibold">AI 助理連接</h1>
         <p className="text-sm text-zinc-600 dark:text-zinc-400">
-          把 ERP 接到你的 AI 助理，直接問「今天有誰還沒來拿」「這張單為什麼不能取」。助理只能查、不能改，也看不到客人電話。
+          把 ERP 接到你的 AI 助理，直接問「今天有誰還沒來拿」「這張單為什麼不能取」。助理只能查；唯一會寫入的是你同意後把總倉多派的貨發到互助板。看不到客人電話。
         </p>
       </div>
 
