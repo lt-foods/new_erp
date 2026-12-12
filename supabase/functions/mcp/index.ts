@@ -254,7 +254,7 @@ const TOOLS = [
   {
     name: "find_customer_orders",
     title: "找客人的單",
-    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。沒有電話。",
+    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。只回訂單號、會員編號與遮過數字的暱稱，不提供電話、姓名等個資。",
     inputSchema: {
       type: "object",
       properties: {
@@ -378,7 +378,7 @@ const INSTRUCTIONS =
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
   "其他都只能查；會寫入或發訊息的都要店長明確同意才呼叫。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。" +
   "資料是繁體中文，時間都是台北時間。" +
-  "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有暱稱與訂單號，沒有電話。" +
+  "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有遮過數字的暱稱、會員編號與訂單號；不提供也不要嘗試取得客人的電話、姓名、地址等個資。" +
   "金額是商品金額（已扣品項折扣、未扣整單折扣與運費）；系統沒有記錄收款。";
 
 // ----------------------------------------------------------------- MCP 本體 --
@@ -554,8 +554,21 @@ async function resolveOaToken(tenantId: string, storeId: number): Promise<{ toke
 }
 
 type LineTarget = {
-  target: string; order_id: number | null; member_id: number; line_user_id: string; customer: string | null; text: string;
+  target: string; order_id: number | null; member_id: number; customer: string | null; text: string;
 };
+
+// 客人的 LINE user ID 不經過 DB 函式回傳（20261212000060：MCP 不給客人個資），在這裡用 service role 查。
+async function followerLineIds(tenantId: string, storeId: number, memberIds: number[]): Promise<Map<number, string>> {
+  const out = new Map<number, string>();
+  if (!memberIds.length) return out;
+  const res = await svc(
+    `store_line_followers?select=member_id,line_user_id&tenant_id=eq.${encodeURIComponent(tenantId)}` +
+      `&store_id=eq.${storeId}&followed=is.true&member_id=in.(${memberIds.join(",")})`,
+  );
+  if (!res.ok) return out;
+  for (const r of await res.json() as { member_id: number; line_user_id: string }[]) out.set(r.member_id, r.line_user_id);
+  return out;
+}
 
 // kind=pickup：到貨通知；kind=message：任意訊息。一次只用一家店（store_id）自己的官方帳號，
 // 收件人限該店官方帳號的好友 —— 規則都在 mcp_line_targets，這裡只負責「預覽 / 店長同意後真的發」。
@@ -590,18 +603,22 @@ async function sendLine(token: string, kind: "pickup" | "message", args: Record<
   if (!SERVICE_KEY) return { error: "not_configured", message: "伺服器沒有設定好，暫時不能發 LINE。" };
 
   const oa = await resolveOaToken(String(prep.tenant_id), storeId);
+  const lineIds = await followerLineIds(String(prep.tenant_id), storeId, targets.map((t) => t.member_id));
   const results: Record<string, unknown>[] = [];
   const failed: { target: string; reason: string }[] = [];
   for (const t of targets) {
     let ok = false;
     let err: string | null = null;
+    const to = lineIds.get(t.member_id);
     if ("error" in oa) {
       err = oa.error;
+    } else if (!to) {
+      err = "客人沒有加這家店的 LINE 官方帳號好友";
     } else {
       const resp = await fetch(LINE_PUSH_URL, {
         method: "POST",
         headers: { Authorization: `Bearer ${oa.token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ to: t.line_user_id, messages: [{ type: "text", text: t.text }] }),
+        body: JSON.stringify({ to, messages: [{ type: "text", text: t.text }] }),
       });
       ok = resp.ok;
       if (!ok) {
@@ -613,7 +630,7 @@ async function sendLine(token: string, kind: "pickup" | "message", args: Record<
     }
     if (!ok) failed.push({ target: t.target, reason: err ?? "發送失敗" });
     results.push({
-      order_id: t.order_id, member_id: t.member_id, line_user_id: t.line_user_id, text: t.text, ok, error: err,
+      order_id: t.order_id, member_id: t.member_id, text: t.text, ok, error: err,
     });
   }
   const rec = await rpc("mcp_line_record", {
