@@ -1,7 +1,8 @@
 // mcp — AI 助理連接器（Model Context Protocol，Streamable HTTP，無狀態）
 //
 // 讓店主在 Claude（含 Claude Duet）/ Meta Muse 等助理裡直接查 ERP。
-// 只讀，唯一例外：post_aid_surplus（店長同意後把總倉多派的貨發到互助板）。
+// 只讀，例外（都要店長同意）：post_aid_surplus（多派的貨發到互助板）、
+// notify_pickup / send_line_message（用「這家店自己的」LINE 官方帳號發訊息，20261212000050）。
 //
 // 路由（全部掛在 https://<ref>.supabase.co/functions/v1/mcp 底下）：
 //   POST /                                        MCP JSON-RPC（initialize / tools/list / tools/call / ping）
@@ -14,12 +15,15 @@
 //
 // 憑證兩種：OAuth 發的 nerp_at_…，或店主在 admin「AI 助理連接」自己產生的 nerp_key_…。
 // 驗證、門市範圍、查詢全部在 DB（20261212000000_mcp_connector.sql 的 SECURITY DEFINER RPC），
-// 這支只用 anon key 轉送，不碰 service role。
+// 這支只用 anon key 轉送；唯一用到 service role 的是 notify_pickup 讀分店 LINE 憑證（store_line_oa_credentials），
+// 誰能發、發給誰、記錄都還是在 DB 的 mcp_line_targets / mcp_line_record。
 //
-// 讀的環境值：SUPABASE_URL / SUPABASE_ANON_KEY（平台內建）、MCP_ADMIN_URL（選填，預設正式 admin 網址）。
+// 讀的環境值：SUPABASE_URL / SUPABASE_ANON_KEY / SUPABASE_SERVICE_ROLE_KEY（平台內建）、
+// MCP_ADMIN_URL（選填，預設正式 admin 網址）、LINE_MESSAGING_CHANNEL_ACCESS_TOKEN（選填，同 admin-line-push 的退路）。
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 const ADMIN_URL = (Deno.env.get("MCP_ADMIN_URL") ?? "https://new-erp-admin.vercel.app").replace(/\/+$/, "");
 const BASE = `${SUPABASE_URL.replace(/\/+$/, "")}/functions/v1/mcp`;
 
@@ -320,6 +324,50 @@ const WRITE_TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
+  {
+    name: "notify_pickup",
+    title: "LINE 通知客人來取貨",
+    description:
+      "用這家店自己的 LINE 官方帳號通知客人「貨到了，可以來取」。只能發已到貨（ready / 部分取貨）的單；" +
+      "12 小時內通知過、客人設不通知、客人沒加這家店官方帳號好友的會自動跳過。" +
+      "兩步：先不帶 confirm 呼叫，回傳要發的對象與內容（不會發）；給店長看、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
+      "message 選填（≤2000 字），可用 {name}（客人暱稱）、{items}（未取品項）、{store}（店名）；不給用預設到貨通知。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: { type: "integer", description: "用哪一家店的官方帳號發（只有一家店可省略）" },
+        order_nos: {
+          type: "array", minItems: 1, maxItems: 30, items: { type: "string" },
+          description: "訂單號（list_pending_pickups / find_customer_orders 取得），一次最多 30 張，必須是這家店的單",
+        },
+        message: { type: "string", maxLength: 2000, description: "自訂內容（選填）" },
+        confirm: { type: "boolean", description: "店長已同意 → true 才會真的發；不帶只預覽" },
+      },
+      required: ["order_nos"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  {
+    name: "send_line_message",
+    title: "LINE 發訊息給客人",
+    description:
+      "用這家店自己的 LINE 官方帳號發任意訊息給客人（活動、補貨到了、提醒…）。要聯絡客人一律用這支或 notify_pickup，不要用其他管道發 LINE。" +
+      "收件人用訂單號（order_nos，必須是這家店的單）或會員編號（member_nos），一次最多 30 位；只發得到有加這家店官方帳號好友的客人。" +
+      "兩步：先不帶 confirm 呼叫，回傳要發的對象與內容（不會發）；給店長看、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
+      "message 必填（≤2000 字），可用 {name}（客人暱稱）、{items}（該單未取品項，只有給訂單號時有）、{store}（店名）。會用掉官方帳號的推播額度。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: { type: "integer", description: "用哪一家店的官方帳號發（只有一家店可省略）" },
+        order_nos: { type: "array", maxItems: 30, items: { type: "string" }, description: "訂單號" },
+        member_nos: { type: "array", maxItems: 30, items: { type: "string" }, description: "會員編號" },
+        message: { type: "string", minLength: 1, maxLength: 2000, description: "要發的內容" },
+        confirm: { type: "boolean", description: "店長已同意 → true 才會真的發；不帶只預覽" },
+      },
+      required: ["message"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
 ];
 
 const ALL_TOOLS = [...TOOLS, ...WRITE_TOOLS];
@@ -327,7 +375,8 @@ const ALL_TOOLS = [...TOOLS, ...WRITE_TOOLS];
 const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.name));
 
 const INSTRUCTIONS =
-  "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（店長同意後把多派的貨發到互助板），其他都只能查。" +
+  "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
+  "其他都只能查；會寫入或發訊息的都要店長明確同意才呼叫。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。" +
   "資料是繁體中文，時間都是台北時間。" +
   "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有暱稱與訂單號，沒有電話。" +
   "金額是商品金額（已扣品項折扣、未扣整單折扣與運費）；系統沒有記錄收款。";
@@ -431,6 +480,15 @@ async function handleMcp(req: Request): Promise<Response> {
       const name = String(msg.params?.name ?? "");
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       if (!TOOL_NAMES.has(name)) return json(rpcError(msg.id, -32602, `Unknown tool: ${name}`));
+      if (name === "notify_pickup" || name === "send_line_message") {
+        const r = await sendLine(token, name === "notify_pickup" ? "pickup" : "message", args);
+        if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+        return json(rpcResult(msg.id, {
+          content: [{ type: "text", text: JSON.stringify(r) }],
+          structuredContent: r,
+          isError: typeof r.error === "string",
+        }));
+      }
       const result = await rpc("mcp_call", { p_token: token, p_tool: name, p_args: args }) as
         Record<string, unknown> | null;
       if (result && result.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
@@ -444,6 +502,124 @@ async function handleMcp(req: Request): Promise<Response> {
     default:
       return json(rpcError(msg.id, -32601, `Method not found: ${method}`));
   }
+}
+
+// ------------------------------------------------------- LINE 到貨通知 --
+// 憑證選法照 admin-line-push 的 resolveOaToken：分店自己的 Messaging API 憑證 → 租戶 env token。
+// （admin-line-push 那份是原版；改其中一份記得對照另一份。）
+const LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push";
+const LINE_TOKEN_URL = "https://api.line.me/v2/oauth/accessToken";
+
+async function svc(path: string, init: RequestInit = {}): Promise<Response> {
+  return await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    ...init,
+    headers: {
+      apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, "Content-Type": "application/json",
+      ...(init.headers ?? {}),
+    },
+  });
+}
+
+async function resolveOaToken(tenantId: string, storeId: number): Promise<{ token: string } | { error: string }> {
+  const res = await svc(
+    `store_line_oa_credentials?select=channel_id,channel_secret,access_token,access_token_expires_at` +
+      `&tenant_id=eq.${encodeURIComponent(tenantId)}&store_id=eq.${storeId}`,
+  );
+  const rows = res.ok ? await res.json() as Record<string, string | null>[] : [];
+  const cred = rows[0];
+  if (cred) {
+    const exp = cred.access_token_expires_at ? Date.parse(cred.access_token_expires_at) : 0;
+    if (cred.access_token && exp > Date.now() + 5 * 60_000) return { token: cred.access_token };
+    const t = await fetch(LINE_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials", client_id: cred.channel_id ?? "", client_secret: cred.channel_secret ?? "",
+      }),
+    });
+    if (!t.ok) return { error: "這家店的 LINE 官方帳號憑證換不到 token，請到後台「分店」重新設定" };
+    const tok = await t.json();
+    await svc(`store_line_oa_credentials?store_id=eq.${storeId}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        access_token: tok.access_token,
+        access_token_expires_at: new Date(Date.now() + (tok.expires_in ?? 0) * 1000).toISOString(),
+      }),
+    }).catch(() => undefined);
+    return { token: tok.access_token };
+  }
+  const envToken = Deno.env.get("LINE_MESSAGING_CHANNEL_ACCESS_TOKEN");
+  if (envToken) return { token: envToken };
+  return { error: "這家店還沒設定 LINE 推播憑證（後台「分店」→ LINE 推播憑證）" };
+}
+
+type LineTarget = {
+  target: string; order_id: number | null; member_id: number; line_user_id: string; customer: string | null; text: string;
+};
+
+// kind=pickup：到貨通知；kind=message：任意訊息。一次只用一家店（store_id）自己的官方帳號，
+// 收件人限該店官方帳號的好友 —— 規則都在 mcp_line_targets，這裡只負責「預覽 / 店長同意後真的發」。
+async function sendLine(token: string, kind: "pickup" | "message", args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const strs = (v: unknown) => Array.isArray(v) ? (v as unknown[]).map(String) : null;
+  const prep = await rpc("mcp_line_targets", {
+    p_token: token,
+    p_store_id: typeof args.store_id === "number" ? args.store_id : null,
+    p_kind: kind,
+    p_order_nos: strs(args.order_nos),
+    p_member_nos: strs(args.member_nos),
+    p_message: typeof args.message === "string" ? args.message : null,
+  }) as Record<string, unknown>;
+  if (prep?.error) return prep;
+
+  const storeId = Number(prep.store_id);
+  const targets = (prep.targets ?? []) as LineTarget[];
+  const skipped = (prep.skipped ?? []) as unknown[];
+
+  if (args.confirm !== true) {
+    return {
+      preview: true,
+      from: `${prep.store} 的 LINE 官方帳號`,
+      will_send: targets.map((t) => ({ target: t.target, customer: t.customer, text: t.text })),
+      skipped,
+      note: targets.length
+        ? "還沒發。把 will_send 的對象與內容給店長看，店長明確同意後，用同樣的參數加 confirm: true 再呼叫一次。"
+        : "沒有可以發的對象。",
+    };
+  }
+  if (!targets.length) return { sent: 0, failed: [], skipped };
+  if (!SERVICE_KEY) return { error: "not_configured", message: "伺服器沒有設定好，暫時不能發 LINE。" };
+
+  const oa = await resolveOaToken(String(prep.tenant_id), storeId);
+  const results: Record<string, unknown>[] = [];
+  const failed: { target: string; reason: string }[] = [];
+  for (const t of targets) {
+    let ok = false;
+    let err: string | null = null;
+    if ("error" in oa) {
+      err = oa.error;
+    } else {
+      const resp = await fetch(LINE_PUSH_URL, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${oa.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ to: t.line_user_id, messages: [{ type: "text", text: t.text }] }),
+      });
+      ok = resp.ok;
+      if (!ok) {
+        const detail = await resp.text();
+        err = resp.status === 400
+          ? "客人可能已封鎖官方帳號"
+          : resp.status === 429 ? "這個月的 LINE 推播額度用完了" : `LINE 回應 ${resp.status}：${detail.slice(0, 200)}`;
+      }
+    }
+    if (!ok) failed.push({ target: t.target, reason: err ?? "發送失敗" });
+    results.push({
+      order_id: t.order_id, member_id: t.member_id, line_user_id: t.line_user_id, text: t.text, ok, error: err,
+    });
+  }
+  const rec = await rpc("mcp_line_record", {
+    p_token: token, p_store_id: storeId, p_kind: kind, p_results: results,
+  }) as Record<string, unknown>;
+  return { from: `${prep.store} 的 LINE 官方帳號`, sent: rec?.sent ?? 0, failed, skipped };
 }
 
 // --------------------------------------------------------------- OAuth 2.1 --
