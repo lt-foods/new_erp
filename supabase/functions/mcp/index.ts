@@ -114,6 +114,36 @@ const TOOLS = [
     },
   },
   {
+    name: "list_scheduled_campaigns",
+    title: "排定要開的團",
+    description:
+      "總倉已排好、還沒開的團（含開團時間、截單時間），每團附 previous_runs：同一個商品在開團日前 lookback_days 天內開過的團與本店當時的單數 / 件數。" +
+      "問「下週一要開哪些團」「要開的團最近有沒有開過」用這支；date 給開團日（YYYY-MM-DD），不給就列未來 3 週。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        date: { type: "string", format: "date", description: "開團日 YYYY-MM-DD（台北時間），不給 = 未來 3 週全部" },
+        lookback_days: { type: "integer", minimum: 7, maximum: 365, description: "往前找幾天內開過（預設 180）" },
+      },
+    },
+  },
+  {
+    name: "campaign_history",
+    title: "開團紀錄查詢",
+    description: "用商品或團名關鍵字查過去開過的團（含排定未開的），附本店單數 / 件數。問「這個以前開過嗎、賣得怎樣」用這支。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        keyword: { type: "string", description: "商品或團名關鍵字，至少 2 個字" },
+        days: { type: "integer", minimum: 7, maximum: 730, description: "往前找幾天（預設 180）" },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "最多回幾團（預設 20）" },
+      },
+      required: ["keyword"],
+    },
+  },
+  {
     name: "list_incoming_transfers",
     title: "在途到貨",
     description: "已出貨、本店還沒按收貨的調撥單（總倉出貨、店對店），含品項與數量。問「今天會到什麼」用這支。",
