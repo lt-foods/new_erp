@@ -57,12 +57,33 @@ async function rpc(fn: string, args: Record<string, unknown>): Promise<unknown> 
 }
 
 // ------------------------------------------------------------------ 工具定義 --
+import { getGuide, GUIDE_TOPIC_NAMES } from "./guide.ts";
+
 const STORE_ID = {
   type: "integer",
   description: "門市 ID（選填）。不給就是你帳號能看的全部門市。可用 list_my_stores 查。",
 };
 
 const TOOLS = [
+  {
+    name: "get_guide",
+    title: "操作手冊",
+    description:
+      "團購 ERP 助理的操作手冊：基本規則，以及找客人、發 LINE、到貨通知、多派發互助、開團、庫存、業績、錯誤處理的步驟。" +
+      "每次對話開始先讀一次（不帶 topic）；要做某件事（特別是發 LINE、發互助）之前，用 topic 讀那一段再照著做。" +
+      "工具回錯誤或跳過時，先讀 topic: errors 再回答店長。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        topic: {
+          type: "string",
+          enum: [...GUIDE_TOPIC_NAMES, "all"],
+          description: "不給 = 基本規則與目錄；all = 全部",
+        },
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
   {
     name: "list_my_stores",
     title: "我的門市",
@@ -391,6 +412,8 @@ const ALL_TOOLS = [...TOOLS, ...WRITE_TOOLS];
 const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.name));
 
 const INSTRUCTIONS =
+  "每次對話開始先呼叫 get_guide 讀基本規則；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
+  "工具回錯誤或跳過時先讀 get_guide topic: errors，不要自己下結論說系統壞了。" +
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
   "其他都只能查；會寫入或發訊息的都要店長明確同意才呼叫。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
   "資料是繁體中文，時間都是台北時間。" +
@@ -496,6 +519,20 @@ async function handleMcp(req: Request): Promise<Response> {
       const name = String(msg.params?.name ?? "");
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       if (!TOOL_NAMES.has(name)) return json(rpcError(msg.id, -32602, `Unknown tool: ${name}`));
+      if (name === "get_guide") {
+        // 手冊不碰資料，但一樣要有效憑證才給（跟其他工具一致）
+        const ok = await rpc("mcp_check_token", { p_token: token });
+        if (ok !== true) return unauthorized("憑證無效或已撤銷");
+        const g = getGuide(args.topic);
+        const text = typeof g.guide === "string"
+          ? g.guide + (g.topics ? "\n\n目錄（topic）：" + JSON.stringify(g.topics) : "")
+          : JSON.stringify(g);
+        return json(rpcResult(msg.id, {
+          content: [{ type: "text", text }],
+          structuredContent: g,
+          isError: typeof g.error === "string",
+        }));
+      }
       if (name === "notify_pickup" || name === "send_line_message") {
         const r = await sendLine(token, name === "notify_pickup" ? "pickup" : "message", args);
         if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
