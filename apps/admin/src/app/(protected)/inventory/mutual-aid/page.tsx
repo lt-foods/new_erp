@@ -22,6 +22,7 @@ import {
   AID_SEARCH_SKU_LIMIT, aidBoardFilterParams, applyAidBoardFilters, safeAidKeyword,
 } from "@/lib/aidBoardFilter";
 import { orderStatusLabel } from "@/lib/orderStatus";
+import { AidSurplusModal } from "@/components/AidSurplusModal";
 
 type Store = { id: number; code: string; name: string };
 type SkuOption = { id: number; sku_code: string; product_name: string; variant_name: string | null };
@@ -192,6 +193,7 @@ export default function MutualAidPage() {
   const [requestModalOpen, setRequestModalOpen] = useState(false);
   const [offerModalOpen, setOfferModalOpen] = useState(false);
   const [manualModalOpen, setManualModalOpen] = useState(false);
+  const [surplusOpen, setSurplusOpen] = useState(false);
   const [threadPost, setThreadPost] = useState<Post | null>(null);
   // 歷史是回頭查的，一次只讀 20 筆，滑到底再按「載入更多」（老闆 2026-08-25）。
   // 進行中維持一次撈完 —— 那是每天要看的工作清單，分頁只會礙事。
@@ -371,6 +373,14 @@ export default function MutualAidPage() {
             className="whitespace-nowrap rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-700"
           >
             ➕ 手動新增現貨
+          </SpinButton>
+          {/* 今天總倉多派的貨（庫存扣掉已承諾還多出來的）→ 店長確認後發到互助（20261212000010） */}
+          <SpinButton
+            type="button"
+            onClick={() => setSurplusOpen(true)}
+            className="whitespace-nowrap rounded-md bg-amber-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-amber-700"
+          >
+            🚚 今日多派
           </SpinButton>
         </div>
       </header>
@@ -628,6 +638,16 @@ export default function MutualAidPage() {
           reloadAndRefreshBadge();
         }}
       />
+
+      {surplusOpen && (
+        <AidSurplusModal
+          open
+          onClose={() => setSurplusOpen(false)}
+          stores={myStoreId != null ? stores.filter((st) => st.id === myStoreId) : stores}
+          defaultStoreId={myStoreId}
+          onPosted={() => reloadAndRefreshBadge()}
+        />
+      )}
 
       {threadPost && (
         <ThreadModal
