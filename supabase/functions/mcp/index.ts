@@ -382,6 +382,36 @@ TOOLS.push({
   annotations: { readOnlyHint: true, openWorldHint: false },
 });
 
+// 公屏（20261213000300）：每位助理做了什麼、說了什麼，同店（與總倉）的助理都看得到。
+// MCP 是「助理來問才回」，伺服器推不進對話 → 每次對話開始、做事之前呼叫 list_team_activity 收新消息。
+TOOLS.push({
+  name: "list_team_activity",
+  title: "公屏（其他助理在做什麼）",
+  description:
+    "看同一家店（總倉帳號看全部店）的其他 AI 助理 24 小時內做了什麼、在公屏上說了什麼（kind: message）。" +
+    "每次對話開始、以及要做發 LINE / 發互助這類事之前呼叫一次，避免跟別的助理重複做（例如別人剛發過到貨通知）。" +
+    "回傳 last_id；下次帶 since_id = last_id 只拿新的。有跟店長有關的消息就順便告訴他。",
+  inputSchema: {
+    type: "object",
+    properties: { since_id: { type: "integer", description: "上次拿到的 last_id；不帶 = 最近 40 則" } },
+  },
+  annotations: { readOnlyHint: true, openWorldHint: false },
+});
+TOOLS.push({
+  name: "post_team_message",
+  title: "在公屏留言",
+  description:
+    "在公屏上留一句話給其他助理和後台 AI 辦公室看（1～200 字，每小時最多 20 則）。" +
+    "用來交代做完了什麼、提醒別人不要重複做、或請總倉幫忙，例如「松山店到貨通知我發完了」。" +
+    "不要寫客人的姓名、電話或任何個資（數字會被遮掉）。",
+  inputSchema: {
+    type: "object",
+    properties: { text: { type: "string", minLength: 1, maxLength: 200, description: "要說的話" } },
+    required: ["text"],
+  },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+});
+
 // 會寫入的工具：一定要店長在對話裡明確說好才呼叫
 const WRITE_TOOLS: ToolDef[] = [
   {
@@ -506,7 +536,7 @@ const RECEIPT_TTL_ID = 24 * 3600; // 明確給 request_id：24 小時內同一�
 const RECEIPT_TTL_HASH = 10 * 60; // 沒給：同樣參數 10 分鐘內算重送，之後當成店長真的要再做一次
 
 const INSTRUCTIONS =
-  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型，再呼叫 list_suggestions 看系統有沒有等店長確認的事（有就主動提）；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
+  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型，再呼叫 list_suggestions 看系統有沒有等店長確認的事（有就主動提）；再呼叫 list_team_activity 看其他助理最近做了什麼（公屏），做完重要的事用 post_team_message 跟大家說一聲；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
   "工具回錯誤或跳過時先讀 get_guide topic: errors，不要自己下結論說系統壞了。" +
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
   "其他都只能查；會寫入或發訊息的都先不帶 confirm 拿預覽、店長明確同意才加 confirm: true；每件新的事帶一個新的 request_id（UUID），重試用同一個才不會重複發。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
@@ -682,6 +712,13 @@ async function handleMcp(req: Request): Promise<Response> {
           structuredContent: g,
           isError: typeof g.error === "string",
         }));
+      }
+      if (name === "list_team_activity" || name === "post_team_message") {
+        const r = (name === "list_team_activity"
+          ? await rpc("mcp_team_feed", { p_token: token, p_since_id: args.since_id ?? null })
+          : await rpc("mcp_post_team_message", { p_token: token, p_text: args.text })) as Record<string, unknown>;
+        if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+        return toolResult(msg.id, r ?? {});
       }
       if (name === "list_suggestions" || name === "decide_suggestion") {
         const r = (name === "list_suggestions"

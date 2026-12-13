@@ -27,6 +27,9 @@ export const GUIDE_RULES = `
    有自己的 3D 人物模型（.glb）就帶 model_url（公開下載網址），辦公室會改用它；給過一次之後不帶也會沿用。
    沒有公開網址可給（檔案只在你手上）就請店長自己到後台「AI 助理連接」按「上傳 .glb 模型」，不要說做不到。
 9. 每次對話開始也呼叫一次 list_suggestions：系統自己找到、等店長確認的事（見 topic「suggestions」），有就主動提。
+10. 公屏：每次對話開始、以及發 LINE / 發互助之前呼叫 list_team_activity，看同店（與總倉）其他助理做了什麼，
+   別人剛做過的就不要重做（例如同一批到貨通知）。做完重要的事用 post_team_message 留一句話（不要寫客人個資）。
+   伺服器沒辦法在對話中途把消息推給你，所以要自己來看；下次帶 since_id = 上次的 last_id 只拿新的。
 `.trim();
 
 const TOPICS: Record<string, { title: string; body: string }> = {

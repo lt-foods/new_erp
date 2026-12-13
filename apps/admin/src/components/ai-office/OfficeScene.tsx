@@ -25,7 +25,16 @@ export type OfficeAgent = {
   look: Record<string, string>;
 };
 
-export type OfficeEvent = { id: number; grant_id: number; tool: string; text: string; ok: boolean; at: string };
+export type OfficeEvent = {
+  id: number;
+  grant_id: number;
+  tool: string;
+  text: string;
+  ok: boolean;
+  at: string;
+  /** message = 助理在公屏上留的話（post_team_message）；action = 做了某件事 */
+  kind?: "action" | "message";
+};
 
 type Props = {
   agents: OfficeAgent[];

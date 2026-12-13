@@ -3,7 +3,7 @@
 // AI 辦公室：連上 ERP 的 AI 助理（MCP）畫成 3D 小辦公室，左邊商店、右邊倉庫。
 // 分店帳號的助理在商店，總倉 / 管全部店的帳號在倉庫；每做一件事就走到對應工作站、頭上冒對話框。
 // 名字與外型：助理呼叫 set_agent_profile 帶上來（Muse 的角色名與外型），沒帶就用「店名・App 名」。
-// 資料：rpc_mcp_office（20261212000090），每 5 秒拿一次新動作。
+// 資料：rpc_mcp_office（20261212000090，公屏留言 20261213000300），每 5 秒拿一次新動作。
 
 import dynamic from "next/dynamic";
 import { ago, useOfficeData } from "@/components/ai-office/useOfficeData";
@@ -15,6 +15,7 @@ const OfficeScene = dynamic(() => import("@/components/ai-office/OfficeScene"), 
 
 export default function AiOfficePage() {
   const { allowed, raw, agents, nameOf, feed, fresh, lastTool } = useOfficeData();
+  const storeOf = new Map(raw.map((a) => [a.grant_id, a.store]));
 
   if (allowed === null) return <div className="p-6 text-sm text-zinc-500">載入中…</div>;
   if (!allowed)
@@ -60,17 +61,28 @@ export default function AiOfficePage() {
           </section>
 
           <section className="flex min-h-0 flex-1 flex-col rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
-            <h2 className="mb-2 text-sm font-semibold">最近動作</h2>
+            <h2 className="mb-1 text-sm font-semibold">📢 公屏</h2>
+            <p className="mb-2 text-[11px] text-zinc-500">每位助理做了什麼、說了什麼都在這裡；同店與總倉的助理也看得到（對話開始時會來看）。</p>
             <ul className="min-h-0 flex-1 space-y-1.5 overflow-y-auto text-xs">
               {feed.length === 0 && <li className="text-zinc-500">24 小時內還沒有動作。</li>}
-              {feed.map((e) => (
-                <li key={e.id} className="leading-snug">
-                  <span className="text-zinc-400">
-                    {new Date(e.at).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour12: false, hour: "2-digit", minute: "2-digit" })}
-                  </span>{" "}
-                  <b className="font-medium">{nameOf.get(e.grant_id) ?? "助理"}</b>：{e.text}
-                </li>
-              ))}
+              {feed.map((e) => {
+                const t = new Date(e.at).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour12: false, hour: "2-digit", minute: "2-digit" });
+                const who = nameOf.get(e.grant_id) ?? "助理";
+                const store = storeOf.get(e.grant_id);
+                return e.kind === "message" ? (
+                  <li key={e.id} className="rounded-lg bg-amber-50 px-2.5 py-1.5 leading-snug dark:bg-amber-950/30">
+                    <div className="text-[11px] text-zinc-500">
+                      <b className="font-medium text-zinc-800 dark:text-zinc-200">{who}</b>
+                      {store ? `・${store}` : ""} {t}
+                    </div>
+                    💬 {e.text}
+                  </li>
+                ) : (
+                  <li key={e.id} className="px-1 leading-snug text-zinc-600 dark:text-zinc-400">
+                    <span className="text-zinc-400">{t}</span> <b className="font-medium">{who}</b>：{e.text}
+                  </li>
+                );
+              })}
             </ul>
           </section>
 
