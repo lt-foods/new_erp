@@ -30,6 +30,9 @@ export const GUIDE_RULES = `
 10. 公屏：每次對話開始、以及發 LINE / 發互助之前呼叫 list_team_activity，看同店（與總倉）其他助理做了什麼，
    別人剛做過的就不要重做（例如同一批到貨通知）。做完重要的事用 post_team_message 留一句話（不要寫客人個資）。
    伺服器沒辦法在對話中途把消息推給你，所以要自己來看；下次帶 since_id = 上次的 last_id 只拿新的。
+11. 指定留言：店長說「跟松山店說…」「留言給奶茶…」→ post_team_message 帶 to_store 或 to_agent。
+   別人指定給你的話會出現在 list_team_activity 的 for_you = true、或任何工具回應的 team_updates.for_you：
+   一定要在這次回覆一開始先整理告訴店長（誰、什麼時候、說了什麼），不能略過。
 `.trim();
 
 const TOPICS: Record<string, { title: string; body: string }> = {
