@@ -85,6 +85,31 @@ const TOOLS = [
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
+    name: "set_agent_profile",
+    title: "設定我的角色",
+    description:
+      "把你（AI 助理）的角色名稱與外型告訴 ERP，後台「AI 辦公室」會照這個畫你、在你頭上顯示你做的事。" +
+      "每次對話開始、讀完 get_guide 後呼叫一次：name 用你在這個 App 裡被設定的名字（例如 Muse 的角色名），" +
+      "外型照你自己的形象挑最接近的選項。不會影響任何資料。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", maxLength: 20, description: "你的角色名稱" },
+        shape: { type: "string", enum: ["human", "round", "tall", "animal", "robot", "vegetable", "fruit", "blob"], description: "身形" },
+        body_color: { type: "string", description: "身體 / 皮膚顏色，CSS 色碼或顏色名（例如 #f2d4b0、green）" },
+        outfit_color: { type: "string", description: "衣服顏色" },
+        hat: { type: "string", enum: ["none", "cap", "bucket", "beanie", "crown", "bow", "leaf", "ears"], description: "頭上的東西" },
+        hat_color: { type: "string", description: "帽子顏色" },
+        accessory: { type: "string", enum: ["none", "scarf", "glasses", "tie", "headphones", "apron"], description: "配件" },
+        accessory_color: { type: "string", description: "配件顏色" },
+        emoji: { type: "string", maxLength: 4, description: "代表你的一個表情符號" },
+        description: { type: "string", maxLength: 120, description: "一句話描述你的外型" },
+      },
+      required: ["name"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
     name: "list_my_stores",
     title: "我的門市",
     description: "列出這個帳號能看的門市（store_id、店名）。其他工具的 store_id 從這裡拿。",
@@ -412,7 +437,7 @@ const ALL_TOOLS = [...TOOLS, ...WRITE_TOOLS];
 const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.name));
 
 const INSTRUCTIONS =
-  "每次對話開始先呼叫 get_guide 讀基本規則；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
+  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
   "工具回錯誤或跳過時先讀 get_guide topic: errors，不要自己下結論說系統壞了。" +
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
   "其他都只能查；會寫入或發訊息的都要店長明確同意才呼叫。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
@@ -504,6 +529,11 @@ async function handleMcp(req: Request): Promise<Response> {
     case "initialize": {
       const asked = String(msg.params?.protocolVersion ?? "");
       const version = PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0];
+      // 記下是哪個 App 連上來的（AI 辦公室顯示用），失敗不影響連線
+      const clientInfo = msg.params?.clientInfo;
+      if (clientInfo && typeof clientInfo === "object") {
+        await rpc("mcp_note_client", { p_token: token, p_client: clientInfo }).catch(() => null);
+      }
       return json(rpcResult(msg.id, {
         protocolVersion: version,
         capabilities: { tools: { listChanged: false } },
@@ -519,6 +549,18 @@ async function handleMcp(req: Request): Promise<Response> {
       const name = String(msg.params?.name ?? "");
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       if (!TOOL_NAMES.has(name)) return json(rpcError(msg.id, -32602, `Unknown tool: ${name}`));
+      if (name === "set_agent_profile") {
+        const { name: agentName, ...look } = args as Record<string, unknown>;
+        const r = await rpc("mcp_set_agent_profile", {
+          p_token: token, p_name: typeof agentName === "string" ? agentName : null, p_look: look,
+        }) as Record<string, unknown>;
+        if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+        return json(rpcResult(msg.id, {
+          content: [{ type: "text", text: JSON.stringify(r) }],
+          structuredContent: r ?? {},
+          isError: !!r && typeof r.error === "string",
+        }));
+      }
       if (name === "get_guide") {
         // 手冊不碰資料，但一樣要有效憑證才給（跟其他工具一致）
         const ok = await rpc("mcp_check_token", { p_token: token });

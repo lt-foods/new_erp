@@ -1,0 +1,14 @@
+AI 辦公室（/ai-office）用的 3D 模型，全部是 CC0 1.0（公眾領域），可自由商用、修改、再散布，不需標示。
+我們仍標註來源：
+
+- Kenney Mini Characters 1.0（mini_male_*, mini_female_*）  https://kenney.nl/assets/mini-characters
+- Kenney Food Kit（apple, banana, carrot, cheese, cake, cookie, donut, watermelon, pumpkin）https://kenney.nl/assets/food-kit
+- Kenney Car Kit（delivery_van）                           https://kenney.nl/assets/car-kit
+- Kenney Furniture Kit（desk, computerScreen, computerKeyboard, chairDesk, loungeSofa, tableCoffee,
+  pottedPlant, plantSmall1, bookcaseOpen, kitchenFridgeBuiltIn, kitchenCabinet, rugRectangle, rugRound,
+  lampRoundFloor, radio）                                   https://kenney.nl/assets/furniture-kit
+- Quaternius（cat, shiba, robot_flyer, slime_green, crate, barrel, barrels）https://quaternius.com
+
+取得方式：npm 套件 @netforge/asset-library-files@0.2.0（meshopt 壓縮版，NOTICE 逐包列出授權）
+與 cortico-world-coo-room-3d@1.2.2（web/models，附 Kenney Furniture Kit 的 CC0 授權）。
+載入需要 meshopt 解碼（three/examples/jsm/libs/meshopt_decoder.module.js）。

@@ -1,5 +1,6 @@
 "use client";
 
+import AiOfficeCard from "@/components/ai-office/AiOfficeCard";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { getSupabase } from "@/lib/supabase";
@@ -196,6 +197,8 @@ export default function Dashboard() {
             <span className="text-xs opacity-70">前往候選池 →</span>
           </Link>
         )}
+
+        <AiOfficeCard />
 
         <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
           <StatCard href="/orders" label={selectedStore ? "本店訂單" : "全部訂單"} value={counts?.orders} accent="text-blue-600 dark:text-blue-400" />
