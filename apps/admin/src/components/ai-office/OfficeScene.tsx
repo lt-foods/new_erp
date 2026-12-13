@@ -12,8 +12,10 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
+import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 import { clone as cloneSkinned } from "three/examples/jsm/utils/SkeletonUtils.js";
 import { withBasePath } from "@/lib/basePath";
+import { getSupabase } from "@/lib/supabase";
 
 export type OfficeAgent = {
   grant_id: number;
@@ -38,18 +40,40 @@ type Props = {
 const MODEL_BASE = withBasePath("/ai-office/models/");
 let loader: GLTFLoader | null = null;
 const cache = new Map<string, Promise<GLTF>>();
-function loadModel(name: string): Promise<GLTF> {
+function getLoader(): GLTFLoader {
   if (!loader) {
     loader = new GLTFLoader();
     loader.setMeshoptDecoder(MeshoptDecoder);
+    // 助理自己給的模型常是 Draco 壓縮（Blender / 各家 AI 生模型的預設）
+    const draco = new DRACOLoader();
+    draco.setDecoderPath(withBasePath("/ai-office/draco/"));
+    loader.setDRACOLoader(draco);
   }
-  let p = cache.get(name);
+  return loader;
+}
+function loadUrl(url: string): Promise<GLTF> {
+  let p = cache.get(url);
   if (!p) {
-    p = loader.loadAsync(`${MODEL_BASE}${name}.glb`);
-    p.catch(() => cache.delete(name));
-    cache.set(name, p);
+    p = getLoader().loadAsync(url);
+    p.catch(() => cache.delete(url));
+    cache.set(url, p);
   }
   return p;
+}
+function loadModel(name: string): Promise<GLTF> {
+  return loadUrl(`${MODEL_BASE}${name}.glb`);
+}
+
+/** 助理自己給的 GLB（set_agent_profile 的 model_url，MCP 存進 ai-office-avatars）的網址 */
+const AVATAR_PATH_RE = /^\d+\/[0-9a-f]{64}\.glb$/;
+function avatarUrl(a: OfficeAgent): string | null {
+  const path = a.look?.model_path;
+  if (!path || !AVATAR_PATH_RE.test(path)) return null;
+  try {
+    return getSupabase().storage.from("ai-office-avatars").getPublicUrl(path).data.publicUrl;
+  } catch {
+    return null;
+  }
 }
 
 const MINIS = [
@@ -440,11 +464,15 @@ function buildNeck(L: Record<string, string>, r: number): THREE.Group {
 }
 
 async function buildCharacter(a: OfficeAgent) {
-  const name = modelFor(a);
-  const gltf = await loadModel(name);
+  // 助理自己給的模型優先；載不到（檔案壞、被刪）就退回內建人物
+  const custom = avatarUrl(a);
+  let gltf: GLTF | null = null;
+  if (custom) gltf = await loadUrl(custom).catch(() => null);
+  const name = gltf ? "custom" : modelFor(a);
+  if (!gltf) gltf = await loadModel(name);
   const model = cloneSkinned(gltf.scene) as THREE.Object3D;
   const L = a.look ?? {};
-  const height = name.startsWith("mini_") ? 2.1 : name === "robot_flyer" ? 1.8 : 1.2;
+  const height = name === "custom" ? 2.0 : name.startsWith("mini_") ? 2.1 : name === "robot_flyer" ? 1.8 : 1.2;
   fit(model, { height, x: 0, z: 0 });
 
   // 史萊姆原色太暗：換成助理指定的身體色（沒指定就亮綠）
@@ -461,7 +489,7 @@ async function buildCharacter(a: OfficeAgent) {
   }
 
   // 蔬菜 / 水果身形：整隻染色（Kenney 小人是貼圖，用顏色相乘）
-  if ((L.shape === "vegetable" || L.shape === "fruit") && L.body_color) {
+  if (name !== "custom" && (L.shape === "vegetable" || L.shape === "fruit") && L.body_color) {
     const tint = color(L.body_color, "#7fb069").lerp(new THREE.Color("#ffffff"), 0.35);
     model.traverse((o) => {
       const m = o as THREE.Mesh;
@@ -500,9 +528,11 @@ async function buildCharacter(a: OfficeAgent) {
       group.add(obj);
     }
   };
-  attach(buildHat(L, r), top);
+  // 自訂模型就是助理想要的樣子，不再幫它加帽子配件
+  const gear = name === "custom" ? {} : L;
+  attach(buildHat(gear, r), top);
   const neckY = head ? (head as THREE.Object3D).getWorldPosition(new THREE.Vector3()).y : top - r * 2;
-  attach(buildNeck(L, r), neckY);
+  attach(buildNeck(gear, r), neckY);
 
   // 腳下的色圈（區分是誰）
   const ring = new THREE.Mesh(
@@ -520,11 +550,13 @@ async function buildCharacter(a: OfficeAgent) {
       const c = pickClip(gltf.animations, ...names);
       if (c) actions[key] = mixer.clipAction(c);
     };
-    reg("idle", "idle");
-    reg("walk", "walk");
+    reg("idle", "idle", "Idle_\\w*", "\\w*idle\\w*", "stand\\w*", "breath\\w*");
+    reg("walk", "walk", "Walk_\\w*", "\\w*walk\\w*", "run", "\\w*run\\w*");
+    // 自訂模型的動畫名字五花八門：認不出 idle 就拿第一段當 idle
+    if (!actions.idle) actions.idle = mixer.clipAction(gltf.animations[0]);
     (Object.keys(WORK_CLIP) as StationKey[]).forEach((k) => reg(`work:${k}`, ...WORK_CLIP[k]));
   }
-  const hasHat = !!L.hat && L.hat !== "none";
+  const hasHat = name !== "custom" && !!L.hat && L.hat !== "none";
   return { group, mixer, actions, headTop: top + (hasHat ? r * 0.9 : 0.1) };
 }
 
