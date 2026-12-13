@@ -403,10 +403,16 @@ TOOLS.push({
   description:
     "在公屏上留一句話給其他助理和後台 AI 辦公室看（1～200 字，每小時最多 20 則）。" +
     "用來交代做完了什麼、提醒別人不要重複做、或請總倉幫忙，例如「松山店到貨通知我發完了」。" +
+    "要指定給誰就帶 to_store（某家店）或 to_agent（某位助理）：對方下次被叫醒時一定會收到、並先告訴他的店長。" +
+    "店長說「跟○○店說…」「留言給奶茶…」就用這支。" +
     "不要寫客人的姓名、電話或任何個資（數字會被遮掉）。",
   inputSchema: {
     type: "object",
-    properties: { text: { type: "string", minLength: 1, maxLength: 200, description: "要說的話" } },
+    properties: {
+      text: { type: "string", minLength: 1, maxLength: 200, description: "要說的話" },
+      to_store: { type: "string", maxLength: 30, description: "選填：只給某家店的助理，例如「松山」「樹林店」；「總倉」= 總倉的助理" },
+      to_agent: { type: "string", maxLength: 30, description: "選填：只給某位助理（他報的名字，例如「奶茶」）；跟 to_store 擇一" },
+    },
     required: ["text"],
   },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -536,7 +542,7 @@ const RECEIPT_TTL_ID = 24 * 3600; // 明確給 request_id：24 小時內同一�
 const RECEIPT_TTL_HASH = 10 * 60; // 沒給：同樣參數 10 分鐘內算重送，之後當成店長真的要再做一次
 
 const INSTRUCTIONS =
-  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型，再呼叫 list_suggestions 看系統有沒有等店長確認的事（有就主動提）；再呼叫 list_team_activity 看其他助理最近做了什麼（公屏），做完重要的事用 post_team_message 跟大家說一聲；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
+  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型，再呼叫 list_suggestions 看系統有沒有等店長確認的事（有就主動提）；再呼叫 list_team_activity 看其他助理最近做了什麼（公屏），做完重要的事用 post_team_message 跟大家說一聲；任何工具的回應裡如果有 team_updates.for_you（別的助理指定留給你的話），一定要在回覆一開始先告訴店長；店長要你轉告別店或別的助理，用 post_team_message 帶 to_store / to_agent；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
   "工具回錯誤或跳過時先讀 get_guide topic: errors，不要自己下結論說系統壞了。" +
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
   "其他都只能查；會寫入或發訊息的都先不帶 confirm 拿預覽、店長明確同意才加 confirm: true；每件新的事帶一個新的 request_id（UUID），重試用同一個才不會重複發。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
@@ -773,11 +779,13 @@ async function withTeamUpdates(res: Response, token: string, tool: string): Prom
     const body = await res.clone().json() as { result?: { content?: { type: string; text: string }[]; structuredContent?: Record<string, unknown> } };
     const r = body.result;
     if (!r?.structuredContent || !Array.isArray(r.content)) return res;
-    const u = await rpc("mcp_team_unseen", { p_token: token }) as { items?: unknown[] } | null;
-    if (!u?.items?.length) return res;
+    const u = await rpc("mcp_team_unseen", { p_token: token }) as { items?: unknown[]; for_you?: unknown[] } | null;
+    if (!u?.items?.length && !u?.for_you?.length) return res;
     const updates = {
-      items: u.items,
-      note: "公屏上其他助理的新消息（你上次之後）。跟店長正在做的事有關（例如別人剛發過同一批通知）就告訴他、不要重做；無關就不用提。",
+      for_you: u.for_you ?? [],
+      items: u.items ?? [],
+      note: "for_you = 別的助理指定留給你（或你這家店）的話：這次回覆一開始一定要先整理告訴店長（誰、說了什麼），不能略過。" +
+        "items = 公屏上其他助理的新消息：跟店長正在做的事有關（例如別人剛發過同一批通知）就告訴他、不要重做；無關就不用提。",
     };
     r.structuredContent = { ...r.structuredContent, team_updates: updates };
     r.content = [...r.content, { type: "text", text: "📢 公屏新消息：" + JSON.stringify(updates) }];
