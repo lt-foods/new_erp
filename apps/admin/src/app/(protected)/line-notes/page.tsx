@@ -1495,6 +1495,9 @@ function CommentsTab({ communityById, notify, fail, readOnly }: {
         .select(`*,line_note_posts${communityId === "" ? "" : "!inner"}(community_id,campaign_id,group_buy_campaigns(id,name,campaign_no))`,
           head ? { count: "exact", head: true } : undefined);
       if (communityId !== "") q = q.eq("line_note_posts.community_id", communityId);
+      // 「忽略」分頁按過「清空」的（cleared_at）不再列出；只是藏起來，沒有刪。
+      // 只濾忽略／全部：被別處按「重試」救回待處理的留言要照常出現在待處理。
+      if (f === "ignored" || f === "all") q = q.is("cleared_at", null);
       return statusFilter(q, f);
     };
     const [main, todoRes, ignRes] = await Promise.all([
@@ -1527,6 +1530,19 @@ function CommentsTab({ communityById, notify, fail, readOnly }: {
       .then(({ data }) => { if (Number(data) > 0) void load(); });
   }, [load]);
   const { busy, retry, setStatus, unbind } = useCommentActions(load, notify, fail);
+  const [clearing, setClearing] = useState(false);
+  const clearIgnored = async () => {
+    const scope = communityId === "" ? "全部社群" : (communityById.get(communityId)?.home_name ?? "這個社群");
+    if (!confirm(`清空「${scope}」忽略分頁的 ${counts.ignored} 則留言？\n清掉後不會再列出（不影響訂單）。`)) return;
+    setClearing(true);
+    const { data, error } = await getSupabase().rpc("rpc_line_note_clear_ignored",
+      { p_community_id: communityId === "" ? null : communityId });
+    setClearing(false);
+    if (error) return fail(error);
+    notify(`已清空 ${Number(data ?? 0)} 則`);
+    setRows(null);
+    void load();
+  };
 
   // 查詢已經照分頁濾過了；待處理再用 isTodo 對一次（member_no_hint 空字串那種 DB 側放行、JS 不算）
   const shown = useMemo(() => {
@@ -1577,6 +1593,10 @@ function CommentsTab({ communityById, notify, fail, readOnly }: {
               <option key={c.id} value={c.id}>{c.home_name || c.home_id}</option>
             ))}
           </select>
+          {filter === "ignored" && !readOnly && counts.ignored > 0 && (
+            <SpinButton type="button" className={`${btn} whitespace-nowrap text-red-600 dark:text-red-400`} loading={clearing}
+              onClick={() => void clearIgnored()}>🧹 一鍵清空</SpinButton>
+          )}
           <button type="button" className={`${btn} whitespace-nowrap`} onClick={() => void load()}>重新整理</button>
         </div>
       </div>
