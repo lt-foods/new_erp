@@ -18,7 +18,36 @@ type Conn = {
   key_hint: string | null;
   created_at: string;
   last_used_at: string | null;
+  agent_name?: string | null;
+  has_model?: boolean;
 };
+
+const MODEL_MAX = 15 * 1024 * 1024;
+
+/** 助理的 3D 人物模型（.glb）：檢查檔頭 → 存到 ai-office-avatars/<grant>/<sha256>.glb → 記到這個連線上 */
+async function uploadModel(grantId: number, file: File): Promise<string | null> {
+  if (file.size > MODEL_MAX) return "檔案太大（上限 15MB）。";
+  const buf = await file.arrayBuffer();
+  const dv = new DataView(buf);
+  if (buf.byteLength < 20 || dv.getUint32(0, true) !== 0x46546c67) {
+    return "不是 .glb 檔（.gltf / .fbx / .vrm 要先轉成 .glb）。";
+  }
+  if (dv.getUint32(4, true) !== 2) return "GLB 版本要是 2.0。";
+  const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", buf))]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const path = `${grantId}/${hash}.glb`;
+  const sb = getSupabase();
+  const up = await sb.storage
+    .from("ai-office-avatars")
+    .upload(path, new Blob([buf], { type: "model/gltf-binary" }), { contentType: "model/gltf-binary", upsert: false });
+  // 同一個檔案傳過了（路徑是內容雜湊）就直接沿用
+  if (up.error && !/exists|duplicate/i.test(up.error.message)) return "上傳失敗，請再試一次。";
+  const { data, error } = await sb.rpc("mcp_set_agent_model", { p_grant_id: grantId, p_path: path });
+  const r = data as { ok?: boolean; error?: string } | null;
+  if (error || !r?.ok) return "存檔失敗，請再試一次。";
+  return null;
+}
 
 function fmt(ts: string | null): string {
   if (!ts) return "—";
@@ -54,6 +83,7 @@ export default function AiConnectPage() {
   const [label, setLabel] = useState("Muse");
   const [newKey, setNewKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [modelBusy, setModelBusy] = useState<number | null>(null);
 
   const [reloadTick, setReloadTick] = useState(0);
   const load = useCallback(() => setReloadTick((n) => n + 1), []);
@@ -90,6 +120,23 @@ export default function AiConnectPage() {
       return;
     }
     setNewKey(r.key);
+    load();
+  }
+
+  async function onModelFile(c: Conn, file: File | undefined) {
+    if (!file) return;
+    setError(null);
+    setModelBusy(c.id);
+    const err = await uploadModel(c.id, file);
+    setModelBusy(null);
+    if (err) setError(err);
+    load();
+  }
+
+  async function clearModel(c: Conn) {
+    if (!window.confirm(`「${c.agent_name || c.label}」改回內建人物？`)) return;
+    const { error: err } = await getSupabase().rpc("mcp_set_agent_model", { p_grant_id: c.id, p_path: "" });
+    if (err) setError("改回失敗，請再試一次。");
     load();
   }
 
@@ -188,11 +235,40 @@ export default function AiConnectPage() {
                   <div className="text-xs text-zinc-500">
                     建立 {fmt(c.created_at)}・最後使用 {fmt(c.last_used_at)}
                   </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-zinc-500">
+                      AI 辦公室人物{c.agent_name ? `「${c.agent_name}」` : ""}：
+                      {c.has_model ? "自訂 3D 模型" : "內建人物"}
+                    </span>
+                    <label className="cursor-pointer rounded-md border border-zinc-300 px-2 py-1 hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800">
+                      {modelBusy === c.id ? "上傳中…" : c.has_model ? "換模型" : "上傳 .glb 模型"}
+                      <input
+                        type="file"
+                        accept=".glb,model/gltf-binary"
+                        className="hidden"
+                        disabled={modelBusy !== null}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = "";
+                          void onModelFile(c, f);
+                        }}
+                      />
+                    </label>
+                    {c.has_model && (
+                      <button
+                        type="button"
+                        onClick={() => void clearModel(c)}
+                        className="rounded-md border border-zinc-300 px-2 py-1 hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                      >
+                        改回內建
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => void revoke(c)}
-                  className="shrink-0 rounded-md border border-red-300 px-3 py-1.5 text-xs text-red-700 hover:bg-red-50"
+                  className="shrink-0 self-start rounded-md border border-red-300 px-3 py-1.5 text-xs text-red-700 hover:bg-red-50"
                 >
                   中斷
                 </button>
