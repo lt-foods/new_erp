@@ -4,7 +4,7 @@
 // 依所屬區域在不同工作站之間走動，做事時播對應動作，新動作在頭上冒對話框。
 //
 // 模型：public/ai-office/models（Kenney / Quaternius，全部 CC0，見 CREDITS.txt），meshopt 壓縮。
-// 資料都從 props 來（useOfficeData 每 5 秒輪詢 rpc_mcp_office），這裡只負責畫。
+// 資料都從 props 來（useOfficeData：有新動作才拿 rpc_mcp_office），這裡只負責畫。
 // 名牌與對話框用 HTML 疊在 canvas 上（中文字比 3D 文字清楚），每一格把頭頂座標投影到螢幕。
 
 import { useEffect, useRef } from "react";
@@ -25,7 +25,16 @@ export type OfficeAgent = {
   look: Record<string, string>;
 };
 
-export type OfficeEvent = { id: number; grant_id: number; tool: string; text: string; ok: boolean; at: string };
+export type OfficeEvent = {
+  id: number;
+  grant_id: number;
+  tool: string;
+  text: string;
+  ok: boolean;
+  at: string;
+  /** message = 助理在公屏上留的話（post_team_message）；action = 做了某件事 */
+  kind?: "action" | "message";
+};
 
 type Props = {
   agents: OfficeAgent[];

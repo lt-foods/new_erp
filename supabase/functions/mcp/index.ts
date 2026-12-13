@@ -382,6 +382,36 @@ TOOLS.push({
   annotations: { readOnlyHint: true, openWorldHint: false },
 });
 
+// 公屏（20261213000300）：每位助理做了什麼、說了什麼，同店（與總倉）的助理都看得到。
+// MCP 是「助理來問才回」，伺服器推不進對話 → 每次對話開始、做事之前呼叫 list_team_activity 收新消息。
+TOOLS.push({
+  name: "list_team_activity",
+  title: "公屏（其他助理在做什麼）",
+  description:
+    "看同一家店（總倉帳號看全部店）的其他 AI 助理 24 小時內做了什麼、在公屏上說了什麼（kind: message）。" +
+    "每次對話開始、以及要做發 LINE / 發互助這類事之前呼叫一次，避免跟別的助理重複做（例如別人剛發過到貨通知）。" +
+    "回傳 last_id；下次帶 since_id = last_id 只拿新的。有跟店長有關的消息就順便告訴他。",
+  inputSchema: {
+    type: "object",
+    properties: { since_id: { type: "integer", description: "上次拿到的 last_id；不帶 = 最近 40 則" } },
+  },
+  annotations: { readOnlyHint: true, openWorldHint: false },
+});
+TOOLS.push({
+  name: "post_team_message",
+  title: "在公屏留言",
+  description:
+    "在公屏上留一句話給其他助理和後台 AI 辦公室看（1～200 字，每小時最多 20 則）。" +
+    "用來交代做完了什麼、提醒別人不要重複做、或請總倉幫忙，例如「松山店到貨通知我發完了」。" +
+    "不要寫客人的姓名、電話或任何個資（數字會被遮掉）。",
+  inputSchema: {
+    type: "object",
+    properties: { text: { type: "string", minLength: 1, maxLength: 200, description: "要說的話" } },
+    required: ["text"],
+  },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+});
+
 // 會寫入的工具：一定要店長在對話裡明確說好才呼叫
 const WRITE_TOOLS: ToolDef[] = [
   {
@@ -506,7 +536,7 @@ const RECEIPT_TTL_ID = 24 * 3600; // 明確給 request_id：24 小時內同一�
 const RECEIPT_TTL_HASH = 10 * 60; // 沒給：同樣參數 10 分鐘內算重送，之後當成店長真的要再做一次
 
 const INSTRUCTIONS =
-  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型，再呼叫 list_suggestions 看系統有沒有等店長確認的事（有就主動提）；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
+  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型，再呼叫 list_suggestions 看系統有沒有等店長確認的事（有就主動提）；再呼叫 list_team_activity 看其他助理最近做了什麼（公屏），做完重要的事用 post_team_message 跟大家說一聲；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
   "工具回錯誤或跳過時先讀 get_guide topic: errors，不要自己下結論說系統壞了。" +
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
   "其他都只能查；會寫入或發訊息的都先不帶 confirm 拿預覽、店長明確同意才加 confirm: true；每件新的事帶一個新的 request_id（UUID），重試用同一個才不會重複發。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
@@ -615,110 +645,145 @@ async function handleMcp(req: Request): Promise<Response> {
     case "tools/list":
       return json(rpcResult(msg.id, { tools: ALL_TOOLS }));
     case "tools/call": {
-      const name = String(msg.params?.name ?? "");
-      if (!TOOL_NAMES.has(name)) return json(rpcError(msg.id, -32602, `Unknown tool: ${name}`));
-      const rawArgs = (msg.params?.arguments ?? {}) as Record<string, unknown>;
-      // 只查詢的工具：模型多帶的欄位（例如 limit）直接忽略、回應裡註明，不要整個擋掉；
-      // 會寫入的工具一律嚴格（多一個不認得的欄位就擋）。
-      const known = (TOOL_SCHEMA.get(name)!.properties ?? {}) as Record<string, unknown>;
-      const ignored = WRITE_TOOL_NAMES.has(name) || typeof rawArgs !== "object" || Array.isArray(rawArgs)
-        ? [] : Object.keys(rawArgs).filter((k) => !(k in known));
-      const cleanArgs = ignored.length
-        ? Object.fromEntries(Object.entries(rawArgs).filter(([k]) => !ignored.includes(k))) : rawArgs;
-      // 第一道關：用工具自己的 inputSchema 檢查，不合格一行 SQL 都不跑（也就不會寫入）
-      const args = coerceArgs(TOOL_SCHEMA.get(name)!, cleanArgs) as Record<string, unknown>;
-      const problems = validateArgs(TOOL_SCHEMA.get(name)!, args);
-      if (problems.length) {
-        const ok = await rpc("mcp_check_token", { p_token: token });
-        if (ok !== true) return unauthorized("憑證無效或已撤銷");
-        await audit(token, name, rawArgs, "bad_arguments");
-        return toolResult(msg.id, {
-          error: "bad_arguments",
-          message: "參數不對，這次沒有執行任何動作。照 details 改好再呼叫（欄位與格式看 tools/list 的 inputSchema）。",
-          details: problems,
-        });
-      }
-      if (name === "set_agent_profile") {
-        const { name: agentName, model_url, model_base64, model_path: _ignored, ...look } =
-          args as Record<string, unknown>;
-        void _ignored; // model_path 只能由這裡存好檔案後給，不收助理自己帶的
-        const wantUrl = typeof model_url === "string" ? model_url.trim() : undefined;
-        const wantB64 = typeof model_base64 === "string" && model_base64.trim() ? model_base64 : undefined;
-        if (wantUrl === "" && !wantB64) {
-          (look as Record<string, unknown>).model_path = "";
-        } else if (wantUrl || wantB64) {
-          const gid = await rpc("mcp_grant_id", { p_token: token });
-          if (typeof gid !== "number") return unauthorized("憑證無效或已撤銷");
-          const saved = await storeAvatar({
-            supabaseUrl: SUPABASE_URL, serviceKey: SERVICE_KEY, grantId: gid,
-            url: wantUrl || undefined, base64: wantUrl ? undefined : wantB64,
-          });
-          if ("error" in saved) {
-            await audit(token, name, { name: agentName, model_url: wantUrl ?? "(base64)" }, saved.error);
-            return toolResult(msg.id, { ...saved, note: "模型沒有換，名字和外型也沒有更新；修好再呼叫一次。" });
-          }
-          (look as Record<string, unknown>).model_path = saved.path;
-        }
-        const r = await rpc("mcp_set_agent_profile", {
-          p_token: token, p_name: typeof agentName === "string" ? agentName : null, p_look: look,
-        }) as Record<string, unknown>;
-        if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
-        return json(rpcResult(msg.id, {
-          content: [{ type: "text", text: JSON.stringify(r) }],
-          structuredContent: r ?? {},
-          isError: !!r && typeof r.error === "string",
-        }));
-      }
-      if (name === "get_guide") {
-        // 手冊不碰資料，但一樣要有效憑證才給（跟其他工具一致）
-        const ok = await rpc("mcp_check_token", { p_token: token });
-        if (ok !== true) return unauthorized("憑證無效或已撤銷");
-        const g = getGuide(args.topic);
-        const text = typeof g.guide === "string"
-          ? g.guide + (g.topics ? "\n\n目錄（topic）：" + JSON.stringify(g.topics) : "")
-          : JSON.stringify(g);
-        return json(rpcResult(msg.id, {
-          content: [{ type: "text", text }],
-          structuredContent: g,
-          isError: typeof g.error === "string",
-        }));
-      }
-      if (name === "list_suggestions" || name === "decide_suggestion") {
-        const r = (name === "list_suggestions"
-          ? await rpc("mcp_list_suggestions", { p_token: token, p_store_id: args.store_id ?? null })
-          : await rpc("mcp_decide_suggestion", {
-            p_token: token, p_id: args.id, p_accept: args.accept === true,
-            // 略過不需要預覽；說好沒帶 confirm 就只預覽
-            p_confirm: args.accept !== true || args.confirm === true,
-          })) as Record<string, unknown>;
-        if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
-        return toolResult(msg.id, r ?? {});
-      }
-      const reqKey = WRITE_TOOL_NAMES.has(name) ? await requestKey(args) : null;
-      if (name === "notify_pickup" || name === "send_line_message") {
-        const r = await sendLine(token, name, args, reqKey!);
-        if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
-        return toolResult(msg.id, r);
-      }
-      if (name === "post_aid_surplus") {
-        const r = await rpc("mcp_post_aid", {
-          p_token: token, p_args: args, p_request_key: reqKey!.key, p_ttl_seconds: reqKey!.ttl,
-          p_confirm: args.confirm === true,
-        }) as Record<string, unknown>;
-        if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
-        return toolResult(msg.id, r);
-      }
-      const result0 = await rpc("mcp_call", { p_token: token, p_tool: name, p_args: args }) as
-        Record<string, unknown> | null;
-      const result = result0 && ignored.length && !result0.error
-        ? { ...result0, ignored_fields: ignored, ignored_note: "這些欄位這支工具沒有，已忽略" } : result0;
-      if (result && result.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
-      // mcp_call 對「看不到這家店」是提早回、沒寫紀錄 → 這裡補記（被拒也要查得到）
-      if (result?.error === "store_not_allowed") await audit(token, name, args, "store_not_allowed");
-      return toolResult(msg.id, result ?? {});
+      const res = await callTool(msg, token);
+      return await withTeamUpdates(res, token, String(msg.params?.name ?? ""));
     }
     default:
       return json(rpcError(msg.id, -32601, `Method not found: ${method}`));
+  }
+}
+
+async function callTool(msg: RpcMsg, token: string): Promise<Response> {
+    const name = String(msg.params?.name ?? "");
+    if (!TOOL_NAMES.has(name)) return json(rpcError(msg.id, -32602, `Unknown tool: ${name}`));
+    const rawArgs = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+    // 只查詢的工具：模型多帶的欄位（例如 limit）直接忽略、回應裡註明，不要整個擋掉；
+    // 會寫入的工具一律嚴格（多一個不認得的欄位就擋）。
+    const known = (TOOL_SCHEMA.get(name)!.properties ?? {}) as Record<string, unknown>;
+    const ignored = WRITE_TOOL_NAMES.has(name) || typeof rawArgs !== "object" || Array.isArray(rawArgs)
+      ? [] : Object.keys(rawArgs).filter((k) => !(k in known));
+    const cleanArgs = ignored.length
+      ? Object.fromEntries(Object.entries(rawArgs).filter(([k]) => !ignored.includes(k))) : rawArgs;
+    // 第一道關：用工具自己的 inputSchema 檢查，不合格一行 SQL 都不跑（也就不會寫入）
+    const args = coerceArgs(TOOL_SCHEMA.get(name)!, cleanArgs) as Record<string, unknown>;
+    const problems = validateArgs(TOOL_SCHEMA.get(name)!, args);
+    if (problems.length) {
+      const ok = await rpc("mcp_check_token", { p_token: token });
+      if (ok !== true) return unauthorized("憑證無效或已撤銷");
+      await audit(token, name, rawArgs, "bad_arguments");
+      return toolResult(msg.id, {
+        error: "bad_arguments",
+        message: "參數不對，這次沒有執行任何動作。照 details 改好再呼叫（欄位與格式看 tools/list 的 inputSchema）。",
+        details: problems,
+      });
+    }
+    if (name === "set_agent_profile") {
+      const { name: agentName, model_url, model_base64, model_path: _ignored, ...look } =
+        args as Record<string, unknown>;
+      void _ignored; // model_path 只能由這裡存好檔案後給，不收助理自己帶的
+      const wantUrl = typeof model_url === "string" ? model_url.trim() : undefined;
+      const wantB64 = typeof model_base64 === "string" && model_base64.trim() ? model_base64 : undefined;
+      if (wantUrl === "" && !wantB64) {
+        (look as Record<string, unknown>).model_path = "";
+      } else if (wantUrl || wantB64) {
+        const gid = await rpc("mcp_grant_id", { p_token: token });
+        if (typeof gid !== "number") return unauthorized("憑證無效或已撤銷");
+        const saved = await storeAvatar({
+          supabaseUrl: SUPABASE_URL, serviceKey: SERVICE_KEY, grantId: gid,
+          url: wantUrl || undefined, base64: wantUrl ? undefined : wantB64,
+        });
+        if ("error" in saved) {
+          await audit(token, name, { name: agentName, model_url: wantUrl ?? "(base64)" }, saved.error);
+          return toolResult(msg.id, { ...saved, note: "模型沒有換，名字和外型也沒有更新；修好再呼叫一次。" });
+        }
+        (look as Record<string, unknown>).model_path = saved.path;
+      }
+      const r = await rpc("mcp_set_agent_profile", {
+        p_token: token, p_name: typeof agentName === "string" ? agentName : null, p_look: look,
+      }) as Record<string, unknown>;
+      if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+      return json(rpcResult(msg.id, {
+        content: [{ type: "text", text: JSON.stringify(r) }],
+        structuredContent: r ?? {},
+        isError: !!r && typeof r.error === "string",
+      }));
+    }
+    if (name === "get_guide") {
+      // 手冊不碰資料，但一樣要有效憑證才給（跟其他工具一致）
+      const ok = await rpc("mcp_check_token", { p_token: token });
+      if (ok !== true) return unauthorized("憑證無效或已撤銷");
+      const g = getGuide(args.topic);
+      const text = typeof g.guide === "string"
+        ? g.guide + (g.topics ? "\n\n目錄（topic）：" + JSON.stringify(g.topics) : "")
+        : JSON.stringify(g);
+      return json(rpcResult(msg.id, {
+        content: [{ type: "text", text }],
+        structuredContent: g,
+        isError: typeof g.error === "string",
+      }));
+    }
+    if (name === "list_team_activity" || name === "post_team_message") {
+      const r = (name === "list_team_activity"
+        ? await rpc("mcp_team_feed", { p_token: token, p_since_id: args.since_id ?? null })
+        : await rpc("mcp_post_team_message", { p_token: token, p_text: args.text })) as Record<string, unknown>;
+      if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+      return toolResult(msg.id, r ?? {});
+    }
+    if (name === "list_suggestions" || name === "decide_suggestion") {
+      const r = (name === "list_suggestions"
+        ? await rpc("mcp_list_suggestions", { p_token: token, p_store_id: args.store_id ?? null })
+        : await rpc("mcp_decide_suggestion", {
+          p_token: token, p_id: args.id, p_accept: args.accept === true,
+          // 略過不需要預覽；說好沒帶 confirm 就只預覽
+          p_confirm: args.accept !== true || args.confirm === true,
+        })) as Record<string, unknown>;
+      if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+      return toolResult(msg.id, r ?? {});
+    }
+    const reqKey = WRITE_TOOL_NAMES.has(name) ? await requestKey(args) : null;
+    if (name === "notify_pickup" || name === "send_line_message") {
+      const r = await sendLine(token, name, args, reqKey!);
+      if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+      return toolResult(msg.id, r);
+    }
+    if (name === "post_aid_surplus") {
+      const r = await rpc("mcp_post_aid", {
+        p_token: token, p_args: args, p_request_key: reqKey!.key, p_ttl_seconds: reqKey!.ttl,
+        p_confirm: args.confirm === true,
+      }) as Record<string, unknown>;
+      if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+      return toolResult(msg.id, r);
+    }
+    const result0 = await rpc("mcp_call", { p_token: token, p_tool: name, p_args: args }) as
+      Record<string, unknown> | null;
+    const result = result0 && ignored.length && !result0.error
+      ? { ...result0, ignored_fields: ignored, ignored_note: "這些欄位這支工具沒有，已忽略" } : result0;
+    if (result && result.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+    // mcp_call 對「看不到這家店」是提早回、沒寫紀錄 → 這裡補記（被拒也要查得到）
+    if (result?.error === "store_not_allowed") await audit(token, name, args, "store_not_allowed");
+    return toolResult(msg.id, result ?? {});
+}
+
+// 公屏的「收到」：助理呼叫任何工具時，順便把其他助理的新消息（留言、發 LINE、發互助…）帶在回應裡
+// （team_updates）。MCP 伺服器推不進對話，這是助理在對話中途收到別人消息的唯一方法。
+const TEAM_SKIP = new Set(["list_team_activity", "get_guide"]);
+async function withTeamUpdates(res: Response, token: string, tool: string): Promise<Response> {
+  if (res.status !== 200 || TEAM_SKIP.has(tool)) return res;
+  try {
+    const body = await res.clone().json() as { result?: { content?: { type: string; text: string }[]; structuredContent?: Record<string, unknown> } };
+    const r = body.result;
+    if (!r?.structuredContent || !Array.isArray(r.content)) return res;
+    const u = await rpc("mcp_team_unseen", { p_token: token }) as { items?: unknown[] } | null;
+    if (!u?.items?.length) return res;
+    const updates = {
+      items: u.items,
+      note: "公屏上其他助理的新消息（你上次之後）。跟店長正在做的事有關（例如別人剛發過同一批通知）就告訴他、不要重做；無關就不用提。",
+    };
+    r.structuredContent = { ...r.structuredContent, team_updates: updates };
+    r.content = [...r.content, { type: "text", text: "📢 公屏新消息：" + JSON.stringify(updates) }];
+    return json(body);
+  } catch {
+    return res;
   }
 }
 
