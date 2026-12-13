@@ -75,7 +75,7 @@ export default function AiOfficePage() {
           </section>
 
           <p className="text-[11px] leading-relaxed text-zinc-500">
-            想讓助理用自己的名字和樣子出現：跟助理說「呼叫 set_agent_profile，用你的名字和外型」。
+            想讓助理用自己的名字和樣子出現：跟助理說「呼叫 set_agent_profile，用你的名字和外型」；有自己的 3D 模型（.glb）就請它一起帶 model_url。
           </p>
         </aside>
       </div>

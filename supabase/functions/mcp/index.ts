@@ -57,6 +57,7 @@ async function rpc(fn: string, args: Record<string, unknown>): Promise<unknown> 
 }
 
 // ------------------------------------------------------------------ 工具定義 --
+import { storeAvatar } from "./avatar.ts";
 import { getGuide, GUIDE_TOPIC_NAMES } from "./guide.ts";
 import { canonicalArgs, coerceArgs, type Schema, sha256Hex, uuidFrom, validateArgs } from "./validate.ts";
 
@@ -110,6 +111,16 @@ const TOOLS: ToolDef[] = [
         accessory_color: { type: "string", description: "配件顏色" },
         emoji: { type: "string", maxLength: 4, description: "代表你的一個表情符號" },
         description: { type: "string", maxLength: 120, description: "一句話描述你的外型" },
+        model_url: {
+          type: "string", maxLength: 2000,
+          description:
+            "你自己的 3D 人物模型：任何人都能直接下載的 .glb 檔網址（https，GLB 2.0，15MB 以內；有 idle / walk 動畫最好）。" +
+            "後台辦公室會改用這個模型畫你。只要給一次，之後呼叫不帶就沿用；給空字串 \"\" = 改回內建人物。",
+        },
+        model_base64: {
+          type: "string",
+          description: "沒有網址可給時，直接把 .glb 檔用 base64 帶上來（跟 model_url 二選一，檔案要小）。",
+        },
       },
       required: ["name"],
     },
@@ -627,7 +638,26 @@ async function handleMcp(req: Request): Promise<Response> {
         });
       }
       if (name === "set_agent_profile") {
-        const { name: agentName, ...look } = args as Record<string, unknown>;
+        const { name: agentName, model_url, model_base64, model_path: _ignored, ...look } =
+          args as Record<string, unknown>;
+        void _ignored; // model_path 只能由這裡存好檔案後給，不收助理自己帶的
+        const wantUrl = typeof model_url === "string" ? model_url.trim() : undefined;
+        const wantB64 = typeof model_base64 === "string" && model_base64.trim() ? model_base64 : undefined;
+        if (wantUrl === "" && !wantB64) {
+          (look as Record<string, unknown>).model_path = "";
+        } else if (wantUrl || wantB64) {
+          const gid = await rpc("mcp_grant_id", { p_token: token });
+          if (typeof gid !== "number") return unauthorized("憑證無效或已撤銷");
+          const saved = await storeAvatar({
+            supabaseUrl: SUPABASE_URL, serviceKey: SERVICE_KEY, grantId: gid,
+            url: wantUrl || undefined, base64: wantUrl ? undefined : wantB64,
+          });
+          if ("error" in saved) {
+            await audit(token, name, { name: agentName, model_url: wantUrl ?? "(base64)" }, saved.error);
+            return toolResult(msg.id, { ...saved, note: "模型沒有換，名字和外型也沒有更新；修好再呼叫一次。" });
+          }
+          (look as Record<string, unknown>).model_path = saved.path;
+        }
         const r = await rpc("mcp_set_agent_profile", {
           p_token: token, p_name: typeof agentName === "string" ? agentName : null, p_look: look,
         }) as Record<string, unknown>;
