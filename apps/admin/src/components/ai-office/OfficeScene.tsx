@@ -13,6 +13,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import { clone as cloneSkinned } from "three/examples/jsm/utils/SkeletonUtils.js";
+import { withBasePath } from "@/lib/basePath";
 
 export type OfficeAgent = {
   grant_id: number;
@@ -33,7 +34,8 @@ type Props = {
 };
 
 // ------------------------------------------------------------------ 模型 --
-const MODEL_BASE = "/ai-office/models/";
+// 線上是 GitHub Pages 的 /new_erp 底下：public 檔案的網址要自己補 basePath（<Link> 才會自動補）
+const MODEL_BASE = withBasePath("/ai-office/models/");
 let loader: GLTFLoader | null = null;
 const cache = new Map<string, Promise<GLTF>>();
 function loadModel(name: string): Promise<GLTF> {
