@@ -893,11 +893,13 @@ async function sendPushes(subs: PushSub[], msg: Record<string, unknown>): Promis
   const payload = JSON.stringify(msg);
   const gone: number[] = [];
   const failed: string[] = [];
+  const okIds: number[] = [];
   let sent = 0;
   const all = Promise.allSettled(subs.map(async (s) => {
     try {
       await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, { TTL: 86400 });
       sent++;
+      okIds.push(s.id);
     } catch (e) {
       const err = e as { statusCode?: number; body?: string; message?: string };
       if (err.statusCode === 404 || err.statusCode === 410) gone.push(s.id);
@@ -907,6 +909,12 @@ async function sendPushes(subs: PushSub[], msg: Record<string, unknown>): Promis
   }));
   await Promise.race([all, new Promise((r) => setTimeout(r, 8000))]);
   if (gone.length) await svc(`staff_push_subscriptions?id=in.(${gone.join(",")})`, { method: "DELETE" });
+  // 後台「已開通知」名單顯示最後一次推成功的時間（20261213001100）
+  if (okIds.length) {
+    await svc(`staff_push_subscriptions?id=in.(${okIds.join(",")})`, {
+      method: "PATCH", body: JSON.stringify({ last_ok_at: new Date().toISOString() }),
+    }).catch(() => null);
+  }
   return { sent, failed };
 }
 
