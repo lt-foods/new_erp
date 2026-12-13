@@ -605,9 +605,16 @@ async function handleMcp(req: Request): Promise<Response> {
     case "tools/call": {
       const name = String(msg.params?.name ?? "");
       if (!TOOL_NAMES.has(name)) return json(rpcError(msg.id, -32602, `Unknown tool: ${name}`));
-      const rawArgs = msg.params?.arguments ?? {};
+      const rawArgs = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+      // 只查詢的工具：模型多帶的欄位（例如 limit）直接忽略、回應裡註明，不要整個擋掉；
+      // 會寫入的工具一律嚴格（多一個不認得的欄位就擋）。
+      const known = (TOOL_SCHEMA.get(name)!.properties ?? {}) as Record<string, unknown>;
+      const ignored = WRITE_TOOL_NAMES.has(name) || typeof rawArgs !== "object" || Array.isArray(rawArgs)
+        ? [] : Object.keys(rawArgs).filter((k) => !(k in known));
+      const cleanArgs = ignored.length
+        ? Object.fromEntries(Object.entries(rawArgs).filter(([k]) => !ignored.includes(k))) : rawArgs;
       // 第一道關：用工具自己的 inputSchema 檢查，不合格一行 SQL 都不跑（也就不會寫入）
-      const args = coerceArgs(TOOL_SCHEMA.get(name)!, rawArgs) as Record<string, unknown>;
+      const args = coerceArgs(TOOL_SCHEMA.get(name)!, cleanArgs) as Record<string, unknown>;
       const problems = validateArgs(TOOL_SCHEMA.get(name)!, args);
       if (problems.length) {
         const ok = await rpc("mcp_check_token", { p_token: token });
@@ -670,8 +677,10 @@ async function handleMcp(req: Request): Promise<Response> {
         if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
         return toolResult(msg.id, r);
       }
-      const result = await rpc("mcp_call", { p_token: token, p_tool: name, p_args: args }) as
+      const result0 = await rpc("mcp_call", { p_token: token, p_tool: name, p_args: args }) as
         Record<string, unknown> | null;
+      const result = result0 && ignored.length && !result0.error
+        ? { ...result0, ignored_fields: ignored, ignored_note: "這些欄位這支工具沒有，已忽略" } : result0;
       if (result && result.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
       // mcp_call 對「看不到這家店」是提早回、沒寫紀錄 → 這裡補記（被拒也要查得到）
       if (result?.error === "store_not_allowed") await audit(token, name, args, "store_not_allowed");
