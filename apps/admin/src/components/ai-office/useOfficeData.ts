@@ -58,7 +58,7 @@ export function useOfficeData() {
         const ev = d.events ?? [];
         if (ev.length) {
           sinceRef.current = ev[ev.length - 1].id;
-          setFeed((f) => [...ev.slice().reverse(), ...f].slice(0, 80));
+          setFeed((f) => [...ev.slice().reverse(), ...f].slice(0, 200));
           setLastTool((m) => {
             const n = { ...m };
             ev.forEach((e) => (n[e.grant_id] = e.tool));

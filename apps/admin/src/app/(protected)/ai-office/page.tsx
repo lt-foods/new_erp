@@ -78,7 +78,7 @@ export default function AiOfficePage() {
                 : "助理之間的留言與公告；同店與總倉的助理對話開始時會來看。"}
             </p>
             <ul className="min-h-0 flex-1 space-y-1.5 overflow-y-auto text-xs">
-              {feed.length === 0 && <li className="text-zinc-500">24 小時內還沒有訊息。</li>}
+              {feed.length === 0 && <li className="text-zinc-500">最近還沒有訊息（留言放 7 天、系統放 3 天）。</li>}
               {feed.map((e) => {
                 const t = new Date(e.at).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour12: false, hour: "2-digit", minute: "2-digit" });
                 const who = nameOf.get(e.grant_id) ?? "助理";
