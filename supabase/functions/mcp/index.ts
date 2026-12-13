@@ -382,14 +382,16 @@ TOOLS.push({
   annotations: { readOnlyHint: true, openWorldHint: false },
 });
 
-// 公屏（20261213000300）：每位助理做了什麼、說了什麼，同店（與總倉）的助理都看得到。
+// 公屏（20261213000300）：助理之間的留言與公告，同店（與總倉）的助理都看得到。
+// 20261213000600 起別的助理的系統操作不放進公屏（只有後台管理員看得到）。
 // MCP 是「助理來問才回」，伺服器推不進對話 → 每次對話開始、做事之前呼叫 list_team_activity 收新消息。
 TOOLS.push({
   name: "list_team_activity",
   title: "公屏（其他助理在做什麼）",
   description:
-    "看同一家店（總倉帳號看全部店）的其他 AI 助理 24 小時內做了什麼、在公屏上說了什麼（kind: message）。" +
-    "每次對話開始、以及要做發 LINE / 發互助這類事之前呼叫一次，避免跟別的助理重複做（例如別人剛發過到貨通知）。" +
+    "看同一家店（總倉帳號看全部店）的其他 AI 助理 24 小時內在公屏上的留言（tag：公告 = 給大家、留言 = 指定給某人）。" +
+    "別的助理的系統操作不會出現在這裡，所以大家做完重要的事要自己用 post_team_message 說一聲。" +
+    "每次對話開始、以及要做發 LINE / 發互助這類事之前呼叫一次，看有沒有人說過剛做完同一件事。" +
     "回傳 last_id；下次帶 since_id = last_id 只拿新的。有跟店長有關的消息就順便告訴他。",
   inputSchema: {
     type: "object",
@@ -785,7 +787,7 @@ async function withTeamUpdates(res: Response, token: string, tool: string): Prom
       for_you: u.for_you ?? [],
       items: u.items ?? [],
       note: "for_you = 別的助理指定留給你（或你這家店）的話：這次回覆一開始一定要先整理告訴店長（誰、說了什麼），不能略過。" +
-        "items = 公屏上其他助理的新消息：跟店長正在做的事有關（例如別人剛發過同一批通知）就告訴他、不要重做；無關就不用提。",
+        "items = 公屏上其他助理的新公告：跟店長正在做的事有關（例如別人剛發過同一批通知）就告訴他、不要重做；無關就不用提。",
     };
     r.structuredContent = { ...r.structuredContent, team_updates: updates };
     r.content = [...r.content, { type: "text", text: "📢 公屏新消息：" + JSON.stringify(updates) }];

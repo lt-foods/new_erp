@@ -25,6 +25,7 @@ const FALLBACK_MS = 60_000;
 
 export function useOfficeData() {
   const [allowed, setAllowed] = useState<boolean | null>(null);
+  const [seeAll, setSeeAll] = useState(false);
   const [raw, setRaw] = useState<RawAgent[]>([]);
   const [feed, setFeed] = useState<OfficeEvent[]>([]);
   const [fresh, setFresh] = useState<OfficeEvent[]>([]);
@@ -49,8 +50,9 @@ export function useOfficeData() {
       const { data, error } = await getSupabase().rpc("rpc_mcp_office", { p_since_id: sinceRef.current });
       if (!alive) return;
       if (!error && data) {
-        const d = data as { allowed: boolean; agents?: RawAgent[]; events?: OfficeEvent[] };
+        const d = data as { allowed: boolean; see_all?: boolean; agents?: RawAgent[]; events?: OfficeEvent[] };
         setAllowed(d.allowed);
+        setSeeAll(!!d.see_all);
         if (!d.allowed) return; // 角色看不到就不用一直問
         setRaw((prev) => (JSON.stringify(prev) === JSON.stringify(d.agents) ? prev : d.agents ?? []));
         const ev = d.events ?? [];
@@ -105,7 +107,7 @@ export function useOfficeData() {
   );
   const nameOf = useMemo(() => new Map(agents.map((a) => [a.grant_id, a.name])), [agents]);
 
-  return { allowed, raw, agents, nameOf, feed, fresh, lastTool };
+  return { allowed, seeAll, raw, agents, nameOf, feed, fresh, lastTool };
 }
 
 export function ago(ts: string): string {

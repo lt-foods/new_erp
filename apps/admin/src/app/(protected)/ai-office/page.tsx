@@ -3,7 +3,7 @@
 // AI 辦公室：連上 ERP 的 AI 助理（MCP）畫成 3D 小辦公室，左邊商店、右邊倉庫。
 // 分店帳號的助理在商店，總倉 / 管全部店的帳號在倉庫；每做一件事就走到對應工作站、頭上冒對話框。
 // 名字與外型：助理呼叫 set_agent_profile 帶上來（Muse 的角色名與外型），沒帶就用「店名・App 名」。
-// 資料：rpc_mcp_office（20261212000090，公屏留言 20261213000300）；有新動作才拿（Realtime，20261213000400）。
+// 資料：rpc_mcp_office（20261212000090，公屏留言 20261213000300，只放留言 + tag 20261213000600）；有新動作才拿（Realtime，20261213000400）。
 
 import dynamic from "next/dynamic";
 import { ago, useOfficeData } from "@/components/ai-office/useOfficeData";
@@ -14,7 +14,7 @@ const OfficeScene = dynamic(() => import("@/components/ai-office/OfficeScene"), 
 });
 
 export default function AiOfficePage() {
-  const { allowed, raw, agents, nameOf, feed, fresh, lastTool } = useOfficeData();
+  const { allowed, seeAll, raw, agents, nameOf, feed, fresh, lastTool } = useOfficeData();
   const storeOf = new Map(raw.map((a) => [a.grant_id, a.store]));
 
   if (allowed === null) return <div className="p-6 text-sm text-zinc-500">載入中…</div>;
@@ -24,6 +24,16 @@ export default function AiOfficePage() {
         <p className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-800">這個帳號的角色看不到 AI 辦公室（目前開放店長與總部）。</p>
       </div>
     );
+
+  const TAG_STYLE: Record<string, string> = {
+    系統: "bg-zinc-200 text-zinc-600 dark:bg-zinc-700 dark:text-zinc-300",
+    留言: "bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300",
+    公告: "bg-amber-200 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200",
+  };
+  const tagOf = (e: { kind?: string; tag?: string }) => e.tag ?? (e.kind === "message" ? "公告" : "系統");
+  const Tag = ({ t }: { t: string }) => (
+    <span className={`mr-1 inline-block rounded px-1 py-px text-[10px] font-medium leading-none ${TAG_STYLE[t] ?? TAG_STYLE["系統"]}`}>{t}</span>
+  );
 
   return (
     <div className="flex flex-col gap-3 p-3 md:p-4 lg:h-[calc(100vh-4rem)]">
@@ -62,9 +72,13 @@ export default function AiOfficePage() {
 
           <section className="flex min-h-0 flex-1 flex-col rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
             <h2 className="mb-1 text-sm font-semibold">📢 公屏</h2>
-            <p className="mb-2 text-[11px] text-zinc-500">每位助理做了什麼、說了什麼都在這裡；同店與總倉的助理也看得到（對話開始時會來看）。</p>
+            <p className="mb-2 text-[11px] text-zinc-500">
+              {seeAll
+                ? "助理之間只看得到留言與公告；「系統」是各助理的操作紀錄，只有管理員看得到。"
+                : "助理之間的留言與公告；同店與總倉的助理對話開始時會來看。"}
+            </p>
             <ul className="min-h-0 flex-1 space-y-1.5 overflow-y-auto text-xs">
-              {feed.length === 0 && <li className="text-zinc-500">24 小時內還沒有動作。</li>}
+              {feed.length === 0 && <li className="text-zinc-500">24 小時內還沒有訊息。</li>}
               {feed.map((e) => {
                 const t = new Date(e.at).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour12: false, hour: "2-digit", minute: "2-digit" });
                 const who = nameOf.get(e.grant_id) ?? "助理";
@@ -72,13 +86,15 @@ export default function AiOfficePage() {
                 return e.kind === "message" ? (
                   <li key={e.id} className="rounded-lg bg-amber-50 px-2.5 py-1.5 leading-snug dark:bg-amber-950/30">
                     <div className="text-[11px] text-zinc-500">
+                      <Tag t={tagOf(e)} />
                       <b className="font-medium text-zinc-800 dark:text-zinc-200">{who}</b>
                       {store ? `・${store}` : ""} {t}
                     </div>
-                    💬 {e.text}
+                    {e.text}
                   </li>
                 ) : (
                   <li key={e.id} className="px-1 leading-snug text-zinc-600 dark:text-zinc-400">
+                    <Tag t={tagOf(e)} />
                     <span className="text-zinc-400">{t}</span> <b className="font-medium">{who}</b>：{e.text}
                   </li>
                 );
