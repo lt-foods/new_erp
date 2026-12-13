@@ -58,6 +58,7 @@ async function rpc(fn: string, args: Record<string, unknown>): Promise<unknown> 
 
 // ------------------------------------------------------------------ 工具定義 --
 import { getGuide, GUIDE_TOPIC_NAMES } from "./guide.ts";
+import { canonicalArgs, coerceArgs, type Schema, sha256Hex, uuidFrom, validateArgs } from "./validate.ts";
 
 const STORE_ID = {
   type: "integer",
@@ -361,7 +362,8 @@ const WRITE_TOOLS = [
     description:
       "把總倉多派的貨發到互助交流板，讓別家店認領。數量不能超過 list_aid_surplus 的 can_post；" +
       "list_aid_surplus 查的是哪一天，這裡的 date 就要帶同一天（預設今天，最多回溯 3 天）。" +
-      "⚠ 呼叫前一定要先把要發的品項與數量列給店長看，店長明確同意後才呼叫；店長沒說好就不要呼叫。",
+      "兩步：先不帶 confirm 呼叫，回傳會發哪些品項與數量（不會發）；給店長看、店長明確同意後，同樣參數（含同一個 request_id）加 confirm: true 再呼叫才會發。" +
+      "request_id 每一批新的發文產生一個新的 UUID；同一個 request_id 重送不會重複發。",
     inputSchema: {
       type: "object",
       properties: {
@@ -381,6 +383,11 @@ const WRITE_TOOLS = [
         },
         expires_days: { type: "integer", minimum: 1, maximum: 14, description: "貼文幾天後下架（預設 3）" },
         date: { type: "string", format: "date", description: "多派是哪一天到的貨（YYYY-MM-DD），要跟 list_aid_surplus 的 date 一樣；預設今天" },
+        confirm: { type: "boolean", description: "店長已同意 → true 才會真的發；不帶只預覽" },
+        request_id: {
+          type: "string", format: "uuid",
+          description: "這一次動作的 UUID：預覽和 confirm: true 用同一個；網路斷掉重試也用同一個（不會重發）；要再做一次新的才換新的",
+        },
       },
       required: ["store_id", "items"],
     },
@@ -392,7 +399,7 @@ const WRITE_TOOLS = [
     description:
       "用這家店自己的 LINE 官方帳號通知客人「貨到了，可以來取」。只能發已到貨（ready / 部分取貨）的單；" +
       "12 小時內通知過、客人設不通知、客人沒加這家店官方帳號好友的會自動跳過。" +
-      "兩步：先不帶 confirm 呼叫，回傳要發的對象、每位的 LINE 名字（line_name）與內容（不會發）；給店長核對 LINE 名字、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
+      "兩步：先不帶 confirm 呼叫，回傳要發的對象、每位的 LINE 名字（line_name）與內容（不會發）；給店長核對 LINE 名字、店長明確同意後，同樣參數（含同一個 request_id）加 confirm: true 再呼叫才會發；同一個 request_id 重送不會重複發。" +
       "message 選填（≤2000 字），可用 {name}（客人暱稱）、{items}（未取品項）、{store}（店名）；不給用預設到貨通知。",
     inputSchema: {
       type: "object",
@@ -404,6 +411,10 @@ const WRITE_TOOLS = [
         },
         message: { type: "string", maxLength: 2000, description: "自訂內容（選填）" },
         confirm: { type: "boolean", description: "店長已同意 → true 才會真的發；不帶只預覽" },
+        request_id: {
+          type: "string", format: "uuid",
+          description: "這一次動作的 UUID：預覽和 confirm: true 用同一個；網路斷掉重試也用同一個（不會重發）；要再做一次新的才換新的",
+        },
       },
       required: ["order_nos"],
     },
@@ -415,7 +426,7 @@ const WRITE_TOOLS = [
     description:
       "用這家店自己的 LINE 官方帳號發任意訊息給客人（活動、補貨到了、提醒…）。要聯絡客人一律用這支或 notify_pickup，不要用其他管道發 LINE。" +
       "收件人用訂單號（order_nos，必須是這家店的單）或會員編號（member_nos），一次最多 30 位；只發得到有加這家店官方帳號好友的客人。" +
-      "兩步：先不帶 confirm 呼叫，回傳要發的對象、每位的 LINE 名字（line_name）與內容（不會發）；給店長核對 LINE 名字、店長明確同意後，同樣參數加 confirm: true 再呼叫才會發。" +
+      "兩步：先不帶 confirm 呼叫，回傳要發的對象、每位的 LINE 名字（line_name）與內容（不會發）；給店長核對 LINE 名字、店長明確同意後，同樣參數（含同一個 request_id）加 confirm: true 再呼叫才會發；同一個 request_id 重送不會重複發。" +
       "message 必填（≤2000 字），可用 {name}（客人暱稱）、{items}（該單未取品項，只有給訂單號時有）、{store}（店名）。會用掉官方帳號的推播額度。",
     inputSchema: {
       type: "object",
@@ -425,6 +436,10 @@ const WRITE_TOOLS = [
         member_nos: { type: "array", maxItems: 30, items: { type: "string" }, description: "會員編號（find_members 取得）" },
         message: { type: "string", minLength: 1, maxLength: 2000, description: "要發的內容" },
         confirm: { type: "boolean", description: "店長已同意 → true 才會真的發；不帶只預覽" },
+        request_id: {
+          type: "string", format: "uuid",
+          description: "這一次動作的 UUID：預覽和 confirm: true 用同一個；網路斷掉重試也用同一個（不會重發）；要再做一次新的才換新的",
+        },
       },
       required: ["message"],
     },
@@ -435,12 +450,17 @@ const WRITE_TOOLS = [
 const ALL_TOOLS = [...TOOLS, ...WRITE_TOOLS];
 
 const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.name));
+const TOOL_SCHEMA = new Map<string, Schema>(ALL_TOOLS.map((t) => [t.name, t.inputSchema as Schema]));
+// 會寫入的工具：預覽 / 店長同意後才做；同一件事重送只做一次（request_id，沒給就用參數雜湊）
+const WRITE_TOOL_NAMES = new Set(WRITE_TOOLS.map((t) => t.name));
+const RECEIPT_TTL_ID = 24 * 3600; // 明確給 request_id：24 小時內同一個都算同一件事
+const RECEIPT_TTL_HASH = 10 * 60; // 沒給：同樣參數 10 分鐘內算重送，之後當成店長真的要再做一次
 
 const INSTRUCTIONS =
   "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
   "工具回錯誤或跳過時先讀 get_guide topic: errors，不要自己下結論說系統壞了。" +
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
-  "其他都只能查；會寫入或發訊息的都要店長明確同意才呼叫。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
+  "其他都只能查；會寫入或發訊息的都先不帶 confirm 拿預覽、店長明確同意才加 confirm: true；每件新的事帶一個新的 request_id（UUID），重試用同一個才不會重複發。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
   "資料是繁體中文，時間都是台北時間。" +
   "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有遮過數字的暱稱、會員編號與訂單號；不提供也不要嘗試取得客人的電話、姓名、地址等個資。" +
   "金額是商品金額（已扣品項折扣、未扣整單折扣與運費）；系統沒有記錄收款。";
@@ -547,8 +567,28 @@ async function handleMcp(req: Request): Promise<Response> {
       return json(rpcResult(msg.id, { tools: ALL_TOOLS }));
     case "tools/call": {
       const name = String(msg.params?.name ?? "");
-      const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       if (!TOOL_NAMES.has(name)) return json(rpcError(msg.id, -32602, `Unknown tool: ${name}`));
+      const rawArgs = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+      // 只查詢的工具：模型多帶的欄位（例如 limit）直接忽略、回應裡註明，不要整個擋掉；
+      // 會寫入的工具一律嚴格（多一個不認得的欄位就擋）。
+      const known = (TOOL_SCHEMA.get(name)!.properties ?? {}) as Record<string, unknown>;
+      const ignored = WRITE_TOOL_NAMES.has(name) || typeof rawArgs !== "object" || Array.isArray(rawArgs)
+        ? [] : Object.keys(rawArgs).filter((k) => !(k in known));
+      const cleanArgs = ignored.length
+        ? Object.fromEntries(Object.entries(rawArgs).filter(([k]) => !ignored.includes(k))) : rawArgs;
+      // 第一道關：用工具自己的 inputSchema 檢查，不合格一行 SQL 都不跑（也就不會寫入）
+      const args = coerceArgs(TOOL_SCHEMA.get(name)!, cleanArgs) as Record<string, unknown>;
+      const problems = validateArgs(TOOL_SCHEMA.get(name)!, args);
+      if (problems.length) {
+        const ok = await rpc("mcp_check_token", { p_token: token });
+        if (ok !== true) return unauthorized("憑證無效或已撤銷");
+        await audit(token, name, rawArgs, "bad_arguments");
+        return toolResult(msg.id, {
+          error: "bad_arguments",
+          message: "參數不對，這次沒有執行任何動作。照 details 改好再呼叫（欄位與格式看 tools/list 的 inputSchema）。",
+          details: problems,
+        });
+      }
       if (name === "set_agent_profile") {
         const { name: agentName, ...look } = args as Record<string, unknown>;
         const r = await rpc("mcp_set_agent_profile", {
@@ -575,28 +615,53 @@ async function handleMcp(req: Request): Promise<Response> {
           isError: typeof g.error === "string",
         }));
       }
+      const reqKey = WRITE_TOOL_NAMES.has(name) ? await requestKey(args) : null;
       if (name === "notify_pickup" || name === "send_line_message") {
-        const r = await sendLine(token, name === "notify_pickup" ? "pickup" : "message", args);
+        const r = await sendLine(token, name, args, reqKey!);
         if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
-        return json(rpcResult(msg.id, {
-          content: [{ type: "text", text: JSON.stringify(r) }],
-          structuredContent: r,
-          isError: typeof r.error === "string",
-        }));
+        return toolResult(msg.id, r);
       }
-      const result = await rpc("mcp_call", { p_token: token, p_tool: name, p_args: args }) as
+      if (name === "post_aid_surplus") {
+        const r = await rpc("mcp_post_aid", {
+          p_token: token, p_args: args, p_request_key: reqKey!.key, p_ttl_seconds: reqKey!.ttl,
+          p_confirm: args.confirm === true,
+        }) as Record<string, unknown>;
+        if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+        return toolResult(msg.id, r);
+      }
+      const result0 = await rpc("mcp_call", { p_token: token, p_tool: name, p_args: args }) as
         Record<string, unknown> | null;
+      const result = result0 && ignored.length && !result0.error
+        ? { ...result0, ignored_fields: ignored, ignored_note: "這些欄位這支工具沒有，已忽略" } : result0;
       if (result && result.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
-      const isError = !!result && typeof result.error === "string";
-      return json(rpcResult(msg.id, {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        structuredContent: result ?? {},
-        isError,
-      }));
+      // mcp_call 對「看不到這家店」是提早回、沒寫紀錄 → 這裡補記（被拒也要查得到）
+      if (result?.error === "store_not_allowed") await audit(token, name, args, "store_not_allowed");
+      return toolResult(msg.id, result ?? {});
     }
     default:
       return json(rpcError(msg.id, -32601, `Method not found: ${method}`));
   }
+}
+
+function toolResult(id: RpcMsg["id"], r: Record<string, unknown>) {
+  return json(rpcResult(id, {
+    content: [{ type: "text", text: JSON.stringify(r) }],
+    structuredContent: r,
+    isError: typeof r.error === "string",
+  }));
+}
+
+/** 被擋的呼叫也留紀錄（mcp_audit_log，ok = false）；記不成不影響回應 */
+async function audit(token: string, tool: string, args: unknown, error: string, requestId?: string) {
+  await rpc("mcp_audit_reject", {
+    p_token: token, p_tool: tool, p_args: args ?? {}, p_error: error, p_request_id: requestId ?? null,
+  }).catch(() => null);
+}
+
+/** 冪等鍵：有 request_id 用它（24 小時）；沒有就用參數雜湊（10 分鐘內同樣參數算重送） */
+async function requestKey(args: Record<string, unknown>): Promise<{ key: string; ttl: number }> {
+  if (typeof args.request_id === "string") return { key: `id:${args.request_id.toLowerCase()}`, ttl: RECEIPT_TTL_ID };
+  return { key: `h:${(await sha256Hex(canonicalArgs(args))).slice(0, 40)}`, ttl: RECEIPT_TTL_HASH };
 }
 
 // ------------------------------------------------------- LINE 到貨通知 --
@@ -667,7 +732,11 @@ async function followerLineIds(tenantId: string, storeId: number, memberIds: num
 
 // kind=pickup：到貨通知；kind=message：任意訊息。一次只用一家店（store_id）自己的官方帳號，
 // 收件人限該店官方帳號的好友 —— 規則都在 mcp_line_targets，這裡只負責「預覽 / 店長同意後真的發」。
-async function sendLine(token: string, kind: "pickup" | "message", args: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function sendLine(
+  token: string, tool: "notify_pickup" | "send_line_message", args: Record<string, unknown>,
+  req: { key: string; ttl: number },
+): Promise<Record<string, unknown>> {
+  const kind = tool === "notify_pickup" ? "pickup" : "message";
   const strs = (v: unknown) => Array.isArray(v) ? (v as unknown[]).map(String) : null;
   const prep = await rpc("mcp_line_targets", {
     p_token: token,
@@ -677,7 +746,10 @@ async function sendLine(token: string, kind: "pickup" | "message", args: Record<
     p_member_nos: strs(args.member_nos),
     p_message: typeof args.message === "string" ? args.message : null,
   }) as Record<string, unknown>;
-  if (prep?.error) return prep;
+  if (prep?.error) {
+    if (prep.error !== "invalid_token") await audit(token, tool, args, String(prep.error), args.request_id as string);
+    return prep;
+  }
 
   const storeId = Number(prep.store_id);
   const targets = (prep.targets ?? []) as LineTarget[];
@@ -697,6 +769,31 @@ async function sendLine(token: string, kind: "pickup" | "message", args: Record<
   if (!targets.length) return { sent: 0, failed: [], skipped };
   if (!SERVICE_KEY) return { error: "not_configured", message: "伺服器沒有設定好，暫時不能發 LINE。" };
 
+  // 第三道關：同一件事只發一次。先佔位；已經發過就回上次的結果
+  const claim = await rpc("mcp_receipt_claim", {
+    p_token: token, p_tool: tool, p_key: req.key, p_ttl_seconds: req.ttl, p_stale_seconds: 120,
+  }) as Record<string, unknown>;
+  if (claim?.error) return claim;
+  if (claim.claimed !== true) {
+    if (claim.in_progress) {
+      return { error: "in_progress", message: "同一則訊息正在發送中，這次沒有重發。等一下用 get_guide topic: errors 的說明再確認結果。" };
+    }
+    return {
+      ...((claim.result ?? {}) as Record<string, unknown>),
+      duplicate: true,
+      note: "這個 request_id（或同樣的內容 10 分鐘內）已經發過了，這次沒有重發。要再發一次請用新的 request_id。",
+    };
+  }
+  const result = await pushLine(token, kind, prep, targets, skipped, storeId,
+    `${claim.grant_id}|${tool}|${req.key}|${claim.generation}`);
+  await rpc("mcp_receipt_finish", { p_token: token, p_tool: tool, p_key: req.key, p_result: result }).catch(() => null);
+  return result;
+}
+
+async function pushLine(
+  token: string, kind: "pickup" | "message", prep: Record<string, unknown>, targets: LineTarget[],
+  skipped: unknown[], storeId: number, retrySeed: string,
+): Promise<Record<string, unknown>> {
   const oa = await resolveOaToken(String(prep.tenant_id), storeId);
   const lineIds = await followerLineIds(String(prep.tenant_id), storeId, targets.map((t) => t.member_id));
   const results: Record<string, unknown>[] = [];
@@ -710,12 +807,16 @@ async function sendLine(token: string, kind: "pickup" | "message", args: Record<
     } else if (!to) {
       err = "客人沒有加這家店的 LINE 官方帳號好友";
     } else {
+      // X-Line-Retry-Key：同一件事、同一位客人永遠是同一把 → 重試時 LINE 回 409、不會再送一次
       const resp = await fetch(LINE_PUSH_URL, {
         method: "POST",
-        headers: { Authorization: `Bearer ${oa.token}`, "Content-Type": "application/json" },
+        headers: {
+          Authorization: `Bearer ${oa.token}`, "Content-Type": "application/json",
+          "X-Line-Retry-Key": await uuidFrom(`${retrySeed}|${t.member_id}|${t.order_id ?? ""}`),
+        },
         body: JSON.stringify({ to, messages: [{ type: "text", text: t.text }] }),
       });
-      ok = resp.ok;
+      ok = resp.ok || resp.status === 409; // 409 = 這把 Retry-Key 已經送過了
       if (!ok) {
         const detail = await resp.text();
         err = resp.status === 400
