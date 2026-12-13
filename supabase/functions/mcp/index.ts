@@ -19,11 +19,14 @@
 // 誰能發、發給誰、記錄都還是在 DB 的 mcp_line_targets / mcp_line_record。
 //
 // 讀的環境值：SUPABASE_URL / SUPABASE_ANON_KEY / SUPABASE_SERVICE_ROLE_KEY（平台內建）、
-// MCP_ADMIN_URL（選填，預設正式 admin 網址）、LINE_MESSAGING_CHANNEL_ACCESS_TOKEN（選填，同 admin-line-push 的退路）。
+// MCP_ADMIN_URL（選填，預設正式 admin 網址）、LINE_MESSAGING_CHANNEL_ACCESS_TOKEN（選填，同 admin-line-push 的退路）、
+// VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY（指定留言推播給店員，跟 admin-notify 同一組；沒設就不推，留言照常）。
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const VAPID_PUBLIC_KEY = Deno.env.get("VAPID_PUBLIC_KEY") ?? "";
+const VAPID_PRIVATE_KEY = Deno.env.get("VAPID_PRIVATE_KEY") ?? "";
 const ADMIN_URL = (Deno.env.get("MCP_ADMIN_URL") ?? "https://new-erp-admin.vercel.app").replace(/\/+$/, "");
 const BASE = `${SUPABASE_URL.replace(/\/+$/, "")}/functions/v1/mcp`;
 
@@ -405,8 +408,10 @@ TOOLS.push({
   description:
     "在公屏上留一句話給其他助理和後台 AI 辦公室看（1～200 字，每小時最多 20 則）。" +
     "用來交代做完了什麼、提醒別人不要重複做、或請總倉幫忙，例如「松山店到貨通知我發完了」。" +
-    "要指定給誰就帶 to_store（某家店）或 to_agent（某位助理）：對方下次被叫醒時一定會收到、並先告訴他的店長。" +
+    "要指定給誰就帶 to_store（某家店）或 to_agent（某位助理）：對方下次被叫醒時一定會收到、並先告訴他的店長；開了手機通知的店長會馬上收到推播（沒指定對象的公告推給同店與總倉）。" +
     "店長說「跟○○店說…」「留言給奶茶…」就用這支。" +
+    "只跟某家店有關的事（例如「松山轉貨給平鎮」）一定要帶 to_store 指定那家店：只有那家店會收到推播；" +
+    "不帶 to_store / to_agent = 公告，同店與總倉全部都會被推播，只有真的要大家都知道才這樣發。" +
     "不要寫客人的姓名、電話或任何個資（數字會被遮掉）。",
   inputSchema: {
     type: "object",
@@ -449,6 +454,10 @@ const WRITE_TOOLS: ToolDef[] = [
         },
         expires_days: { type: "integer", minimum: 1, maximum: 14, description: "貼文幾天後下架（預設 3）" },
         date: { type: "string", format: "date", description: "多派是哪一天到的貨（YYYY-MM-DD），要跟 list_aid_surplus 的 date 一樣；預設今天" },
+        notify_stores: {
+          type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 30 },
+          description: "選填：發出去後只推手機通知給這幾家店（店名，例如 [\"松山\", \"樹林店\"]；\"總倉\" = 總倉）。不帶 = 推給所有開了通知的人",
+        },
         confirm: { type: "boolean", description: "店長已同意 → true 才會真的發；不帶只預覽" },
         request_id: {
           type: "string", format: "uuid",
@@ -733,8 +742,15 @@ async function callTool(msg: RpcMsg, token: string): Promise<Response> {
     if (name === "list_team_activity" || name === "post_team_message") {
       const r = (name === "list_team_activity"
         ? await rpc("mcp_team_feed", { p_token: token, p_since_id: args.since_id ?? null })
-        : await rpc("mcp_post_team_message", { p_token: token, p_text: args.text })) as Record<string, unknown>;
+        : await rpc("mcp_post_team_message", {
+          p_token: token, p_text: args.text, p_to_store: args.to_store ?? null, p_to_agent: args.to_agent ?? null,
+        })) as Record<string, unknown>;
       if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+      // 留言：推手機通知（指定 → 收件人；公告 → 同店與總倉，20261213000900）；推不出去不影響留言
+      if (name === "post_team_message" && r?.ok === true && typeof r.id === "number") {
+        const { sent: pushed } = await pushStaff("_mcp_push_targets", { p_msg_id: r.id });
+        if (pushed > 0) r.note = `${r.note ?? ""}已經推手機通知給 ${pushed} 台裝置。`;
+      }
       return toolResult(msg.id, r ?? {});
     }
     if (name === "list_suggestions" || name === "decide_suggestion") {
@@ -760,6 +776,29 @@ async function callTool(msg: RpcMsg, token: string): Promise<Response> {
         p_confirm: args.confirm === true,
       }) as Record<string, unknown>;
       if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+      // 真的發出去（不是預覽、不是重送）→ 推手機通知給所有開了通知的人（20261213000900）
+      const posted = Array.isArray(r?.posted) ? r.posted as unknown[] : [];
+      const notify = Array.isArray(args.notify_stores) && args.notify_stores.length ? args.notify_stores as string[] : null;
+      const note0 = typeof r?.note === "string" ? r.note : "";
+      if (r?.preview && notify) {
+        // 預覽先檢查店名，讓店長在同意前就知道會推給誰
+        const c = await (await svc("rpc/_mcp_check_stores", { method: "POST", body: JSON.stringify({ p_token: token, p_names: notify }) })).json()
+          .catch(() => null) as { labels?: string[]; unknown?: string[]; stores?: string[] } | null;
+        if (c) {
+          r.notify_to = c.labels ?? [];
+          if (c.unknown?.length) {
+            r.notify_unknown = c.unknown;
+            r.notify_store_choices = c.stores ?? [];
+            r.note = `${note0}notify_stores 裡這些店名找不到：${c.unknown.join("、")}，請從 notify_store_choices 改正再發。`;
+          }
+        }
+      }
+      if (args.confirm === true && !r?.error && !r?.preview && !r?.duplicate && posted.length) {
+        const { sent: pushed, info } = await pushStaff("_mcp_push_aid", { p_token: token, p_posted: posted, p_stores: notify });
+        const to = Array.isArray(info.to) && info.to.length ? `（${(info.to as string[]).join("、")}）` : "";
+        r.note = `${note0}${pushed > 0 ? `已經推手機通知給 ${pushed} 台裝置${to}。` : `推手機通知：對象${to || "（所有人）"}目前沒有人開通知。`}` +
+          (Array.isArray(info.unknown) && info.unknown.length ? `找不到的店名沒推：${(info.unknown as string[]).join("、")}。` : "");
+      }
       return toolResult(msg.id, r);
     }
     const result0 = await rpc("mcp_call", { p_token: token, p_tool: name, p_args: args }) as
@@ -823,6 +862,44 @@ async function requestKey(args: Record<string, unknown>): Promise<{ key: string;
 // （admin-line-push 那份是原版；改其中一份記得對照另一份。）
 const LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push";
 const LINE_TOKEN_URL = "https://api.line.me/v2/oauth/accessToken";
+
+// ------------------------------------------------------- 指定留言的手機推播 --
+// 收件人與內容由 DB 決定（_mcp_push_targets 留言、_mcp_push_aid 互助；service role 才能叫）；這裡只負責送出。
+// 404 / 410 = 那台裝置已經取消訂閱 → 刪掉。整段最多等 8 秒。
+async function pushStaff(fn: string, body: Record<string, unknown>): Promise<{ sent: number; info: Record<string, unknown> }> {
+  if (!SERVICE_KEY || !VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return { sent: 0, info: {} };
+  try {
+    const res = await svc(`rpc/${fn}`, { method: "POST", body: JSON.stringify(body) });
+    if (!res.ok) return { sent: 0, info: {} };
+    const t = await res.json() as {
+      title?: string; body?: string; tag?: string; path?: string; to?: string[]; unknown?: string[];
+      subs?: { id: number; endpoint: string; p256dh: string; auth: string }[];
+    };
+    const info = { to: t.to, unknown: t.unknown };
+    const subs = t.subs ?? [];
+    if (!subs.length) return { sent: 0, info };
+    const { default: webpush } = await import("https://esm.sh/web-push@3.6.7");
+    webpush.setVapidDetails("mailto:admin@new-erp.com", VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+    const payload = JSON.stringify({ title: t.title, body: t.body, tag: t.tag, path: t.path });
+    const gone: number[] = [];
+    let ok = 0;
+    const send = Promise.allSettled(subs.map(async (s) => {
+      try {
+        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, { TTL: 86400 });
+        ok++;
+      } catch (e) {
+        const code = (e as { statusCode?: number }).statusCode;
+        if (code === 404 || code === 410) gone.push(s.id);
+      }
+    }));
+    await Promise.race([send, new Promise((r) => setTimeout(r, 8000))]);
+    if (gone.length) await svc(`staff_push_subscriptions?id=in.(${gone.join(",")})`, { method: "DELETE" });
+    return { sent: ok, info };
+  } catch (e) {
+    console.error("push failed", e);
+    return { sent: 0, info: {} };
+  }
+}
 
 async function svc(path: string, init: RequestInit = {}): Promise<Response> {
   return await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {

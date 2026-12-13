@@ -34,6 +34,9 @@ export const GUIDE_RULES = `
 11. 指定留言：店長說「跟松山店說…」「留言給奶茶…」→ post_team_message 帶 to_store 或 to_agent。
    別人指定給你的話會出現在 list_team_activity 的 for_you = true、或任何工具回應的 team_updates.for_you：
    一定要在這次回覆一開始先整理告訴店長（誰、什麼時候、說了什麼），不能略過。
+12. 推播：留言與發互助都會推手機通知給對方店長，所以要發給「對的人」——
+   只跟某家店有關（例如松山轉貨給平鎮）→ post_team_message 帶 to_store「平鎮」，只有平鎮收到；
+   發互助想讓特定店知道 → post_aid_surplus 帶 notify_stores；不指定才是全部人都收到。
 `.trim();
 
 const TOPICS: Record<string, { title: string; body: string }> = {
