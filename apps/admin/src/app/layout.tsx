@@ -30,6 +30,8 @@ const bp = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 export const metadata: Metadata = {
   title: getAdminTitle(),
   description: `${getTenantName()} 管理後台`,
+  // 手機通知要用（iPhone 一定要「加入主畫面」從桌面開才能收推播）。檔案在 public/，路徑同樣手動補 basePath。
+  manifest: `${bp}/manifest.webmanifest`,
   icons: {
     icon: [
       { url: `${bp}/icons/ios/32.png`, sizes: "32x32", type: "image/png" },

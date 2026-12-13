@@ -6,6 +6,7 @@
 // 已連線的助理 / 金鑰都列在下面，可以隨時中斷。全部只讀，DB 見 20261212000000_mcp_connector.sql。
 
 import { useCallback, useEffect, useState } from "react";
+import StaffPushToggle from "@/components/StaffPushToggle";
 import { getSupabase } from "@/lib/supabase";
 import SpinButton from "@/components/SpinButton";
 
@@ -166,6 +167,8 @@ export default function AiConnectPage() {
       ) : (
         <>
           <p className="text-sm text-zinc-600 dark:text-zinc-400">助理看得到的門市：{stores.length ? stores.join("、") : "（無）"}</p>
+
+          <StaffPushToggle />
 
           <section className="space-y-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
             <h2 className="font-medium">Claude／Claude Duet</h2>
