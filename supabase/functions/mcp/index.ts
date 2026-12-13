@@ -408,7 +408,7 @@ TOOLS.push({
   description:
     "在公屏上留一句話給其他助理和後台 AI 辦公室看（1～200 字，每小時最多 20 則）。" +
     "用來交代做完了什麼、提醒別人不要重複做、或請總倉幫忙，例如「松山店到貨通知我發完了」。" +
-    "要指定給誰就帶 to_store（某家店）或 to_agent（某位助理）：對方下次被叫醒時一定會收到、並先告訴他的店長；對方店長有開手機通知的話也會馬上收到推播。" +
+    "要指定給誰就帶 to_store（某家店）或 to_agent（某位助理）：對方下次被叫醒時一定會收到、並先告訴他的店長；開了手機通知的店長會馬上收到推播（沒指定對象的公告推給同店與總倉）。" +
     "店長說「跟○○店說…」「留言給奶茶…」就用這支。" +
     "不要寫客人的姓名、電話或任何個資（數字會被遮掉）。",
   inputSchema: {
@@ -740,10 +740,10 @@ async function callTool(msg: RpcMsg, token: string): Promise<Response> {
           p_token: token, p_text: args.text, p_to_store: args.to_store ?? null, p_to_agent: args.to_agent ?? null,
         })) as Record<string, unknown>;
       if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
-      // 指定留言：推手機通知給收件人（20261213000800）；推不出去不影響留言
-      if (name === "post_team_message" && r?.ok === true && r.to && typeof r.id === "number") {
-        const pushed = await pushTeamMessage(r.id);
-        if (pushed > 0) r.note = `${r.note ?? ""}對方有開手機通知，已經推給 ${pushed} 台裝置。`;
+      // 留言：推手機通知（指定 → 收件人；公告 → 同店與總倉，20261213000900）；推不出去不影響留言
+      if (name === "post_team_message" && r?.ok === true && typeof r.id === "number") {
+        const pushed = await pushStaff("_mcp_push_targets", { p_msg_id: r.id });
+        if (pushed > 0) r.note = `${r.note ?? ""}已經推手機通知給 ${pushed} 台裝置。`;
       }
       return toolResult(msg.id, r ?? {});
     }
@@ -770,6 +770,12 @@ async function callTool(msg: RpcMsg, token: string): Promise<Response> {
         p_confirm: args.confirm === true,
       }) as Record<string, unknown>;
       if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+      // 真的發出去（不是預覽、不是重送）→ 推手機通知給所有開了通知的人（20261213000900）
+      const posted = Array.isArray(r?.posted) ? r.posted as unknown[] : [];
+      if (args.confirm === true && !r?.error && !r?.preview && !r?.duplicate && posted.length) {
+        const pushed = await pushStaff("_mcp_push_aid", { p_token: token, p_posted: posted });
+        if (pushed > 0) r.note = `${typeof r.note === "string" ? r.note : ""}已經推手機通知給 ${pushed} 台裝置。`;
+      }
       return toolResult(msg.id, r);
     }
     const result0 = await rpc("mcp_call", { p_token: token, p_tool: name, p_args: args }) as
@@ -835,12 +841,12 @@ const LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push";
 const LINE_TOKEN_URL = "https://api.line.me/v2/oauth/accessToken";
 
 // ------------------------------------------------------- 指定留言的手機推播 --
-// 收件人與內容由 DB 的 _mcp_push_targets 決定（service role 才能叫）；這裡只負責送出。
+// 收件人與內容由 DB 決定（_mcp_push_targets 留言、_mcp_push_aid 互助；service role 才能叫）；這裡只負責送出。
 // 404 / 410 = 那台裝置已經取消訂閱 → 刪掉。整段最多等 8 秒。
-async function pushTeamMessage(msgId: number): Promise<number> {
+async function pushStaff(fn: string, body: Record<string, unknown>): Promise<number> {
   if (!SERVICE_KEY || !VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return 0;
   try {
-    const res = await svc("rpc/_mcp_push_targets", { method: "POST", body: JSON.stringify({ p_msg_id: msgId }) });
+    const res = await svc(`rpc/${fn}`, { method: "POST", body: JSON.stringify(body) });
     if (!res.ok) return 0;
     const t = await res.json() as {
       title?: string; body?: string; tag?: string; path?: string;

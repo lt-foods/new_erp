@@ -1,6 +1,6 @@
 "use client";
 
-// 手機通知開關：有助理「指定留言」給你或你這家店時，手機跳通知（20261213000800）。
+// 手機通知開關：助理留言（指定／公告）或發互助時，手機跳通知（20261213000800 / 000900）。
 // 推播由 mcp 函式送出（VAPID 跟會員推播同一組），service worker 在 public/staff-push-sw.js。
 // iPhone 只有「加入主畫面」後從桌面圖示開啟才有推播（Safari 分頁裡 PushManager 不存在）。
 
@@ -84,7 +84,7 @@ export default function StaffPushToggle({ compact = false }: { compact?: boolean
       const err = error?.message ?? (data as { error?: string } | null)?.error;
       if (err) throw new Error(err);
       setState("on");
-      setMsg("已開啟。有助理指定留言給你或你這家店時，這台裝置會跳通知。");
+      setMsg("已開啟。助理留言或發互助時，這台裝置會跳通知。");
     } catch (e) {
       setState("off");
       setMsg(`開啟失敗：${e instanceof Error ? e.message : String(e)}`);
@@ -112,7 +112,7 @@ export default function StaffPushToggle({ compact = false }: { compact?: boolean
     unsupported: "這個瀏覽器不支援通知，請改用 Chrome、Edge 或手機。",
     "ios-home": "iPhone：先按 Safari 下面的「分享」→「加入主畫面」，再從桌面的圖示打開這一頁，才能開啟通知。",
     denied: "通知被封鎖了：到瀏覽器（或手機設定）的網站權限把通知改成「允許」，再回來按開啟。",
-    off: "有助理指定留言給你或你這家店時，手機跳通知。每台裝置要各自開一次。",
+    off: "助理留言給你（或你這家店）、發公告、發互助時，手機跳通知。每台裝置要各自開一次。",
     on: "這台裝置已開啟通知。",
     busy: "處理中…",
   };
