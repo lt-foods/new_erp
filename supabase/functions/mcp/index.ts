@@ -452,6 +452,10 @@ const WRITE_TOOLS: ToolDef[] = [
         },
         expires_days: { type: "integer", minimum: 1, maximum: 14, description: "貼文幾天後下架（預設 3）" },
         date: { type: "string", format: "date", description: "多派是哪一天到的貨（YYYY-MM-DD），要跟 list_aid_surplus 的 date 一樣；預設今天" },
+        notify_stores: {
+          type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 30 },
+          description: "選填：發出去後只推手機通知給這幾家店（店名，例如 [\"松山\", \"樹林店\"]；\"總倉\" = 總倉）。不帶 = 推給所有開了通知的人",
+        },
         confirm: { type: "boolean", description: "店長已同意 → true 才會真的發；不帶只預覽" },
         request_id: {
           type: "string", format: "uuid",
@@ -742,7 +746,7 @@ async function callTool(msg: RpcMsg, token: string): Promise<Response> {
       if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
       // 留言：推手機通知（指定 → 收件人；公告 → 同店與總倉，20261213000900）；推不出去不影響留言
       if (name === "post_team_message" && r?.ok === true && typeof r.id === "number") {
-        const pushed = await pushStaff("_mcp_push_targets", { p_msg_id: r.id });
+        const { sent: pushed } = await pushStaff("_mcp_push_targets", { p_msg_id: r.id });
         if (pushed > 0) r.note = `${r.note ?? ""}已經推手機通知給 ${pushed} 台裝置。`;
       }
       return toolResult(msg.id, r ?? {});
@@ -772,9 +776,26 @@ async function callTool(msg: RpcMsg, token: string): Promise<Response> {
       if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
       // 真的發出去（不是預覽、不是重送）→ 推手機通知給所有開了通知的人（20261213000900）
       const posted = Array.isArray(r?.posted) ? r.posted as unknown[] : [];
+      const notify = Array.isArray(args.notify_stores) && args.notify_stores.length ? args.notify_stores as string[] : null;
+      const note0 = typeof r?.note === "string" ? r.note : "";
+      if (r?.preview && notify) {
+        // 預覽先檢查店名，讓店長在同意前就知道會推給誰
+        const c = await (await svc("rpc/_mcp_check_stores", { method: "POST", body: JSON.stringify({ p_token: token, p_names: notify }) })).json()
+          .catch(() => null) as { labels?: string[]; unknown?: string[]; stores?: string[] } | null;
+        if (c) {
+          r.notify_to = c.labels ?? [];
+          if (c.unknown?.length) {
+            r.notify_unknown = c.unknown;
+            r.notify_store_choices = c.stores ?? [];
+            r.note = `${note0}notify_stores 裡這些店名找不到：${c.unknown.join("、")}，請從 notify_store_choices 改正再發。`;
+          }
+        }
+      }
       if (args.confirm === true && !r?.error && !r?.preview && !r?.duplicate && posted.length) {
-        const pushed = await pushStaff("_mcp_push_aid", { p_token: token, p_posted: posted });
-        if (pushed > 0) r.note = `${typeof r.note === "string" ? r.note : ""}已經推手機通知給 ${pushed} 台裝置。`;
+        const { sent: pushed, info } = await pushStaff("_mcp_push_aid", { p_token: token, p_posted: posted, p_stores: notify });
+        const to = Array.isArray(info.to) && info.to.length ? `（${(info.to as string[]).join("、")}）` : "";
+        r.note = `${note0}${pushed > 0 ? `已經推手機通知給 ${pushed} 台裝置${to}。` : `推手機通知：對象${to || "（所有人）"}目前沒有人開通知。`}` +
+          (Array.isArray(info.unknown) && info.unknown.length ? `找不到的店名沒推：${(info.unknown as string[]).join("、")}。` : "");
       }
       return toolResult(msg.id, r);
     }
@@ -843,17 +864,18 @@ const LINE_TOKEN_URL = "https://api.line.me/v2/oauth/accessToken";
 // ------------------------------------------------------- 指定留言的手機推播 --
 // 收件人與內容由 DB 決定（_mcp_push_targets 留言、_mcp_push_aid 互助；service role 才能叫）；這裡只負責送出。
 // 404 / 410 = 那台裝置已經取消訂閱 → 刪掉。整段最多等 8 秒。
-async function pushStaff(fn: string, body: Record<string, unknown>): Promise<number> {
-  if (!SERVICE_KEY || !VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return 0;
+async function pushStaff(fn: string, body: Record<string, unknown>): Promise<{ sent: number; info: Record<string, unknown> }> {
+  if (!SERVICE_KEY || !VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return { sent: 0, info: {} };
   try {
     const res = await svc(`rpc/${fn}`, { method: "POST", body: JSON.stringify(body) });
-    if (!res.ok) return 0;
+    if (!res.ok) return { sent: 0, info: {} };
     const t = await res.json() as {
-      title?: string; body?: string; tag?: string; path?: string;
+      title?: string; body?: string; tag?: string; path?: string; to?: string[]; unknown?: string[];
       subs?: { id: number; endpoint: string; p256dh: string; auth: string }[];
     };
+    const info = { to: t.to, unknown: t.unknown };
     const subs = t.subs ?? [];
-    if (!subs.length) return 0;
+    if (!subs.length) return { sent: 0, info };
     const { default: webpush } = await import("https://esm.sh/web-push@3.6.7");
     webpush.setVapidDetails("mailto:admin@new-erp.com", VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
     const payload = JSON.stringify({ title: t.title, body: t.body, tag: t.tag, path: t.path });
@@ -870,10 +892,10 @@ async function pushStaff(fn: string, body: Record<string, unknown>): Promise<num
     }));
     await Promise.race([send, new Promise((r) => setTimeout(r, 8000))]);
     if (gone.length) await svc(`staff_push_subscriptions?id=in.(${gone.join(",")})`, { method: "DELETE" });
-    return ok;
+    return { sent: ok, info };
   } catch (e) {
     console.error("push failed", e);
-    return 0;
+    return { sent: 0, info: {} };
   }
 }
 
