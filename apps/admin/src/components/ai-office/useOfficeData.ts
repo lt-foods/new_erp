@@ -1,7 +1,8 @@
 "use client";
 
-// AI 辦公室的資料：每 5 秒問一次 rpc_mcp_office（20261212000090），只拿上次之後的新動作。
-// /ai-office 整頁與儀表板的小卡共用。
+// AI 辦公室的資料：rpc_mcp_office（20261212000090），只拿上次之後的新動作。
+// 不再每 5 秒問：訂閱 ai_office_pings（20261213000400，有新動作才變）的 Realtime 變動，收到才拿；
+// 另外每 60 秒補問一次，免得 Realtime 斷線時畫面停住。/ai-office 整頁與儀表板的小卡共用。
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getSupabase } from "@/lib/supabase";
@@ -20,7 +21,7 @@ export type RawAgent = {
   last_used_at: string;
 };
 
-const POLL_MS = 5000;
+const FALLBACK_MS = 60_000;
 
 export function useOfficeData() {
   const [allowed, setAllowed] = useState<boolean | null>(null);
@@ -33,8 +34,17 @@ export function useOfficeData() {
   useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let busy = false;
+    let again = false;
 
     const poll = async () => {
+      // 同時只跑一趟；跑的時候又來通知就跑完再補一趟
+      if (busy) {
+        again = true;
+        return;
+      }
+      busy = true;
+      if (timer) clearTimeout(timer);
       const first = sinceRef.current === null;
       const { data, error } = await getSupabase().rpc("rpc_mcp_office", { p_since_id: sinceRef.current });
       if (!alive) return;
@@ -61,12 +71,24 @@ export function useOfficeData() {
       } else if (first) {
         setAllowed(false);
       }
-      timer = setTimeout(poll, POLL_MS);
+      busy = false;
+      if (again) {
+        again = false;
+        void poll();
+        return;
+      }
+      timer = setTimeout(poll, FALLBACK_MS);
     };
     void poll();
+    const sb = getSupabase();
+    const channel = sb
+      .channel("ai-office-pings")
+      .on("postgres_changes", { event: "*", schema: "public", table: "ai_office_pings" }, () => void poll())
+      .subscribe();
     return () => {
       alive = false;
       if (timer) clearTimeout(timer);
+      void sb.removeChannel(channel);
     };
   }, []);
 

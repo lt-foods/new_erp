@@ -3,7 +3,7 @@
 // AI 辦公室：連上 ERP 的 AI 助理（MCP）畫成 3D 小辦公室，左邊商店、右邊倉庫。
 // 分店帳號的助理在商店，總倉 / 管全部店的帳號在倉庫；每做一件事就走到對應工作站、頭上冒對話框。
 // 名字與外型：助理呼叫 set_agent_profile 帶上來（Muse 的角色名與外型），沒帶就用「店名・App 名」。
-// 資料：rpc_mcp_office（20261212000090，公屏留言 20261213000300），每 5 秒拿一次新動作。
+// 資料：rpc_mcp_office（20261212000090，公屏留言 20261213000300）；有新動作才拿（Realtime，20261213000400）。
 
 import dynamic from "next/dynamic";
 import { ago, useOfficeData } from "@/components/ai-office/useOfficeData";
