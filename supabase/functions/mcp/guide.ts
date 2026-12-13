@@ -24,6 +24,7 @@ export const GUIDE_RULES = `
 7. 查不到或不確定的數字就再查一次或直說不知道，不要估。
 8. 每次對話開始（讀完這份規則後）呼叫一次 set_agent_profile，帶你在這個 App 裡的角色名稱與外型
    （身形、顏色、帽子、配件）。後台「AI 辦公室」會用它畫你，不影響任何資料。
+9. 每次對話開始也呼叫一次 list_suggestions：系統自己找到、等店長確認的事（見 topic「suggestions」），有就主動提。
 `.trim();
 
 const TOPICS: Record<string, { title: string; body: string }> = {
@@ -132,6 +133,26 @@ const TOPICS: Record<string, { title: string; body: string }> = {
 - 熱銷商品：top_items(store_id, date_from, date_to)，最多 93 天。
 - 金額是商品金額（已扣品項折扣，未扣整單折扣與運費）。系統沒有記錄收款，
   不要說「已收」「未付款」。
+`.trim(),
+  },
+  suggestions: {
+    title: "系統建議（待店長確認的事）",
+    body: `
+# 系統建議（list_suggestions / decide_suggestion）
+
+系統每 30 分鐘（早上 8 點到晚上 9 點半）自己掃一次，把該做的事做成建議，**不會自己動手**，要店長說好。
+店長在後台首頁「待你確認」也看得到同一批，誰先處理都可以，另一邊會顯示已處理。
+
+1. 對話開始 list_suggestions(store_id)。沒有就不用提。
+2. 有的話用一兩句話告訴店長（哪家店、什麼事、多少），問要不要做。
+3. aid_surplus（今天總倉多派、可以發互助）：
+   - 店長說好 → decide_suggestion(id, accept: true) 拿預覽，把 will_post 的品項與數量給店長看。
+   - 店長同意 → 同一個 id 加 confirm: true 才會發。只想發一部分 → 改用 post_aid_surplus 自己挑（見 topic「aid_surplus」）。
+4. pickup_reminder（貨到超過 3 天還沒取）：
+   - 店長說好 → decide_suggestion(id, accept: true) 會回 order_nos，接著照 topic「pickup」用 notify_pickup 發
+     （一定要先預覽、讓店長核對 LINE 名字，再 confirm）。
+5. 店長說不用 → decide_suggestion(id, accept: false)。
+6. 回 already：已經有人（後台或另一個助理）處理過了，照實說，不要重做。
 `.trim(),
   },
   errors: {
