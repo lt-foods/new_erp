@@ -866,39 +866,68 @@ const LINE_TOKEN_URL = "https://api.line.me/v2/oauth/accessToken";
 // ------------------------------------------------------- 指定留言的手機推播 --
 // 收件人與內容由 DB 決定（_mcp_push_targets 留言、_mcp_push_aid 互助；service role 才能叫）；這裡只負責送出。
 // 404 / 410 = 那台裝置已經取消訂閱 → 刪掉。整段最多等 8 秒。
+type PushSub = { id: number; endpoint: string; p256dh: string; auth: string };
+
 async function pushStaff(fn: string, body: Record<string, unknown>): Promise<{ sent: number; info: Record<string, unknown> }> {
   if (!SERVICE_KEY || !VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return { sent: 0, info: {} };
   try {
     const res = await svc(`rpc/${fn}`, { method: "POST", body: JSON.stringify(body) });
     if (!res.ok) return { sent: 0, info: {} };
     const t = await res.json() as {
-      title?: string; body?: string; tag?: string; path?: string; to?: string[]; unknown?: string[];
-      subs?: { id: number; endpoint: string; p256dh: string; auth: string }[];
+      title?: string; body?: string; tag?: string; path?: string; to?: string[]; unknown?: string[]; subs?: PushSub[];
     };
     const info = { to: t.to, unknown: t.unknown };
-    const subs = t.subs ?? [];
-    if (!subs.length) return { sent: 0, info };
-    const { default: webpush } = await import("https://esm.sh/web-push@3.6.7");
-    webpush.setVapidDetails("mailto:admin@new-erp.com", VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
-    const payload = JSON.stringify({ title: t.title, body: t.body, tag: t.tag, path: t.path });
-    const gone: number[] = [];
-    let ok = 0;
-    const send = Promise.allSettled(subs.map(async (s) => {
-      try {
-        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, { TTL: 86400 });
-        ok++;
-      } catch (e) {
-        const code = (e as { statusCode?: number }).statusCode;
-        if (code === 404 || code === 410) gone.push(s.id);
-      }
-    }));
-    await Promise.race([send, new Promise((r) => setTimeout(r, 8000))]);
-    if (gone.length) await svc(`staff_push_subscriptions?id=in.(${gone.join(",")})`, { method: "DELETE" });
-    return { sent: ok, info };
+    const r = await sendPushes(t.subs ?? [], { title: t.title, body: t.body, tag: t.tag, path: t.path });
+    return { sent: r.sent, info };
   } catch (e) {
     console.error("push failed", e);
     return { sent: 0, info: {} };
   }
+}
+
+/** 送出；404 / 410（裝置已取消訂閱）刪掉那筆。最多等 8 秒。其他錯誤記 log、回傳狀態碼。 */
+async function sendPushes(subs: PushSub[], msg: Record<string, unknown>): Promise<{ sent: number; failed: string[] }> {
+  if (!subs.length || !VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return { sent: 0, failed: [] };
+  const { default: webpush } = await import("https://esm.sh/web-push@3.6.7");
+  webpush.setVapidDetails("mailto:admin@new-erp.com", VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+  const payload = JSON.stringify(msg);
+  const gone: number[] = [];
+  const failed: string[] = [];
+  let sent = 0;
+  const all = Promise.allSettled(subs.map(async (s) => {
+    try {
+      await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, { TTL: 86400 });
+      sent++;
+    } catch (e) {
+      const err = e as { statusCode?: number; body?: string; message?: string };
+      if (err.statusCode === 404 || err.statusCode === 410) gone.push(s.id);
+      failed.push(`${err.statusCode ?? "?"} ${(err.body ?? err.message ?? "").slice(0, 120)}`);
+      console.error("push send failed", new URL(s.endpoint).host, err.statusCode, (err.body ?? err.message ?? "").slice(0, 200));
+    }
+  }));
+  await Promise.race([all, new Promise((r) => setTimeout(r, 8000))]);
+  if (gone.length) await svc(`staff_push_subscriptions?id=in.(${gone.join(",")})`, { method: "DELETE" });
+  return { sent, failed };
+}
+
+// 後台「送測試通知」：用登入的憑證（不是 MCP 憑證），只推給自己的裝置（帶 endpoint 就只推那一台）。
+async function handlePushTest(req: Request): Promise<Response> {
+  const auth = req.headers.get("authorization") ?? "";
+  if (!/^Bearer\s+\S+/i.test(auth)) return json({ error: "missing authorization" }, 401);
+  const u = await fetch(`${SUPABASE_URL}/auth/v1/user`, { headers: { apikey: ANON_KEY, Authorization: auth } });
+  if (!u.ok) return json({ error: "invalid token" }, 401);
+  const user = await u.json() as { id?: string };
+  if (!user.id || !/^[0-9a-f-]{36}$/.test(user.id)) return json({ error: "invalid token" }, 401);
+  if (!SERVICE_KEY || !VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return json({ error: "伺服器沒有設定推播" }, 503);
+  const body = await req.json().catch(() => ({})) as { endpoint?: unknown };
+  let q = `staff_push_subscriptions?select=id,endpoint,p256dh,auth&user_id=eq.${user.id}`;
+  if (typeof body.endpoint === "string" && body.endpoint) q += `&endpoint=eq.${encodeURIComponent(body.endpoint)}`;
+  const subs = (await (await svc(q)).json()) as PushSub[];
+  if (!Array.isArray(subs) || !subs.length) return json({ error: "這台裝置還沒開啟通知" }, 400);
+  const r = await sendPushes(subs, {
+    title: "🔔 測試通知", body: "收到這則就代表手機通知正常。", tag: "push-test", path: "ai-office/",
+  });
+  return json({ ok: r.sent > 0, sent: r.sent, failed: r.failed });
 }
 
 async function svc(path: string, init: RequestInit = {}): Promise<Response> {
@@ -1176,6 +1205,7 @@ Deno.serve(async (req) => {
     if (path === "/register" && req.method === "POST") return await handleRegister(req);
     if (path === "/authorize" && req.method === "GET") return handleAuthorize(url);
     if (path === "/token" && req.method === "POST") return await handleToken(req);
+    if (path === "/push-test" && req.method === "POST") return await handlePushTest(req);
 
     if (path === "/") {
       if (req.method === "POST") return await handleMcp(req);

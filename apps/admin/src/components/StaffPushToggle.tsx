@@ -6,6 +6,7 @@
 
 import { useEffect, useState } from "react";
 import { BASE_PATH } from "@/lib/basePath";
+import { invokeEdge } from "@/lib/edgeInvoke";
 import { getSupabase } from "@/lib/supabase";
 
 const VAPID_PUBLIC_KEY =
@@ -107,6 +108,23 @@ export default function StaffPushToggle({ compact = false }: { compact?: boolean
     }
   }
 
+  // 推一則給自己這台裝置（mcp 函式的 /push-test，用登入憑證驗身份）
+  async function test() {
+    setMsg("送出中…");
+    try {
+      const sub = await currentSub();
+      const { data, error } = await invokeEdge<{ ok?: boolean; sent?: number; failed?: string[] }>(
+        getSupabase(), "mcp/push-test", { endpoint: sub?.endpoint ?? null }, "測試通知送不出去",
+      );
+      if (error) return setMsg(`測試失敗：${error}`);
+      setMsg(data?.ok
+        ? "已送出，幾秒內手機應該會跳通知。沒跳的話，看一下手機的「設定 → 通知」有沒有允許這個 App。"
+        : `推播服務拒收：${(data?.failed ?? []).join("；") || "原因不明"}。請按「關閉」再「開啟」一次。`);
+    } catch (e) {
+      setMsg(`測試失敗：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   const hint: Record<State, string> = {
     checking: "檢查中…",
     unsupported: "這個瀏覽器不支援通知，請改用 Chrome、Edge 或手機。",
@@ -122,9 +140,14 @@ export default function StaffPushToggle({ compact = false }: { compact?: boolean
       <div className="flex items-center justify-between gap-3">
         <h2 className={compact ? "text-sm font-semibold" : "font-medium"}>📲 手機通知</h2>
         {state === "on" ? (
-          <button onClick={disable} className="rounded-md border border-zinc-300 px-3 py-1 text-xs dark:border-zinc-700">
-            關閉
-          </button>
+          <div className="flex gap-2">
+            <button onClick={test} className="rounded-md bg-zinc-900 px-3 py-1 text-xs text-white dark:bg-zinc-100 dark:text-zinc-900">
+              送測試通知
+            </button>
+            <button onClick={disable} className="rounded-md border border-zinc-300 px-3 py-1 text-xs dark:border-zinc-700">
+              關閉
+            </button>
+          </div>
         ) : state === "off" || state === "busy" ? (
           <button
             onClick={enable}
