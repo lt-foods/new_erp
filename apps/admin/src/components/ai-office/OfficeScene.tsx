@@ -124,8 +124,13 @@ function prop(parent: THREE.Object3D, name: string, o: FitOpts) {
 }
 
 // ------------------------------------------------------------------ 場地 --
-const ROOM_W = 12;
-const ROOM_D = 10;
+// 原本 12 × 10，人一多就擠成一團 → 放大成 17 × 13；擺設照比例攤開（KX / KZ），人物大小不變
+const ROOM_W = 17;
+const ROOM_D = 13;
+const KX = ROOM_W / 12;
+const KZ = ROOM_D / 10;
+const sx = (dx: number) => dx * KX;
+const sz = (z: number) => z * KZ;
 const STORE_X = -ROOM_W / 2 - 0.25; // 商店中心
 const WH_X = ROOM_W / 2 + 0.25; // 倉庫中心
 
@@ -133,20 +138,20 @@ type StationKey = "counter" | "line" | "shelf" | "desk" | "aid" | "lounge";
 
 const STATIONS: Record<"store" | "warehouse", Record<StationKey, [number, number]>> = {
   store: {
-    counter: [STORE_X - 2.4, 1.0],
-    line: [STORE_X + 3.8, 2.4],
-    shelf: [STORE_X - 3.6, -2.6],
-    desk: [STORE_X + 2.6, -2.0],
-    aid: [STORE_X + 0.2, -3.4],
-    lounge: [STORE_X + 0.2, 2.6],
+    counter: [STORE_X + sx(-2.4), sz(1.0)],
+    line: [STORE_X + sx(3.8), sz(2.4)],
+    shelf: [STORE_X + sx(-3.6), -ROOM_D / 2 + 2.4], // 貼著後牆的貨架
+    desk: [STORE_X + sx(2.6), sz(-2.0)],
+    aid: [STORE_X + sx(0.2), -ROOM_D / 2 + 1.6], // 互助板掛在後牆
+    lounge: [STORE_X + sx(0.2), sz(2.6)],
   },
   warehouse: {
-    counter: [WH_X - 3.4, 2.2],
-    line: [WH_X - 0.6, 3.0],
-    shelf: [WH_X + 2.4, -1.4],
-    desk: [WH_X - 3.4, -2.0],
-    aid: [WH_X - 0.2, -3.4],
-    lounge: [WH_X + 3.4, 3.2],
+    counter: [WH_X + sx(-3.4), sz(2.2)],
+    line: [WH_X + sx(-0.6), sz(3.0)],
+    shelf: [WH_X + sx(2.4), sz(-1.4)],
+    desk: [WH_X + sx(-3.4), sz(-2.0)],
+    aid: [WH_X + sx(-0.2), -ROOM_D / 2 + 1.6],
+    lounge: [WH_X + sx(3.4), sz(3.2)],
   },
 };
 
@@ -248,7 +253,7 @@ function buildRoom(world: THREE.Object3D, cx: number, kind: "store" | "warehouse
     }
   } else {
     for (const z of [-0.6, 1.4]) {
-      const s = box(ROOM_W - 1, 0.005, 0.08, "#f4c430", cx, 0.003, z);
+      const s = box(ROOM_W - 1, 0.005, 0.08, "#f4c430", cx, 0.003, sz(z));
       s.castShadow = false;
       g.add(s);
     }
@@ -310,15 +315,15 @@ function buildRoom(world: THREE.Object3D, cx: number, kind: "store" | "warehouse
       prop(g, f, { width: 0.4, x: S.shelf[0] - 0.65 + i * 0.3, z: S.shelf[1] + 1.4, y: 0.42 }),
     );
     // 冰箱、燈、小盆栽、地墊
-    prop(g, "kitchenFridgeBuiltIn", { height: 2.2, x: cx + 5.2, z: back + 0.1 });
-    prop(g, "lampRoundFloor", { height: 1.6, x: cx - 5.3, z: 3.8 });
+    prop(g, "kitchenFridgeBuiltIn", { height: 2.2, x: cx + ROOM_W / 2 - 0.8, z: back + 0.1 });
+    prop(g, "lampRoundFloor", { height: 1.6, x: cx - ROOM_W / 2 + 0.7, z: ROOM_D / 2 - 1.2 });
     prop(g, "plantSmall1", { height: 0.6, x: S.counter[0] + 1.6, z: S.counter[1] - 1.0 });
     prop(g, "rugRectangle", { width: 2.6, x: S.counter[0], z: S.counter[1] + 0.2 });
   } else {
     // 高貨架＋木箱
     for (let r = 0; r < 3; r++) {
-      const z = -3.2 + r * 1.7;
-      const rx = cx + 4.2;
+      const z = sz(-3.2 + r * 1.7);
+      const rx = cx + sx(4.2);
       for (const dx of [-0.8, 0.8]) g.add(box(0.1, 2.5, 1.2, "#e76f51", rx + dx, 1.25, z));
       for (let lv = 0; lv < 3; lv++) {
         g.add(box(1.7, 0.06, 1.2, "#3d5a80", rx, 0.15 + lv * 0.85, z));
@@ -330,13 +335,13 @@ function buildRoom(world: THREE.Object3D, cx: number, kind: "store" | "warehouse
     g.add(box(2.4, 0.9, 0.9, "#6c757d", S.counter[0], 0.45, S.counter[1] - 1.0));
     prop(g, "crate", { width: 0.6, x: S.counter[0] - 0.6, z: S.counter[1] - 1.0, y: 0.9 });
     for (let i = 0; i < 2; i++) {
-      g.add(box(1.2, 0.14, 1.2, "#8b6b4a", cx - 0.2 + i * 1.6, 0.07, 0.4));
-      prop(g, "crate", { width: 0.9, x: cx - 0.2 + i * 1.6, z: 0.4, y: 0.14 });
-      prop(g, "crate", { width: 0.7, x: cx - 0.2 + i * 1.6, z: 0.4, y: 0.75 });
+      g.add(box(1.2, 0.14, 1.2, "#8b6b4a", cx + sx(-0.2) + i * 1.6, 0.07, sz(0.4)));
+      prop(g, "crate", { width: 0.9, x: cx + sx(-0.2) + i * 1.6, z: sz(0.4), y: 0.14 });
+      prop(g, "crate", { width: 0.7, x: cx + sx(-0.2) + i * 1.6, z: sz(0.4), y: 0.75 });
     }
-    prop(g, "barrels", { width: 1.2, x: cx - 5.0, z: back + 0.4 });
+    prop(g, "barrels", { width: 1.2, x: cx - ROOM_W / 2 + 1.0, z: back + 0.4 });
     // 貨車停在門口
-    prop(g, "delivery_van", { width: 2.4, x: cx + 1.0, z: 3.9, rotY: -Math.PI / 2 });
+    prop(g, "delivery_van", { width: 2.4, x: cx + sx(1.0), z: ROOM_D / 2 - 1.3, rotY: -Math.PI / 2 });
   }
 }
 
@@ -577,7 +582,7 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.minZoom = 0.6;
-    controls.maxZoom = 3;
+    controls.maxZoom = 4;
     controls.maxPolarAngle = Math.PI / 2.4;
 
     scene.add(new THREE.HemisphereLight("#ffffff", "#c9b8a6", 1.5));
@@ -586,7 +591,7 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
     sun.shadow.bias = -0.0005;
-    Object.assign(sun.shadow.camera, { left: -18, right: 18, top: 18, bottom: -18 });
+    Object.assign(sun.shadow.camera, { left: -26, right: 26, top: 26, bottom: -26 });
     scene.add(sun);
 
     // 所有東西掛在 world 底下：直式畫面（手機）把整個辦公室轉 90°，商店 / 倉庫改成上下排
@@ -595,8 +600,9 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
     buildRoom(world, STORE_X, "store");
     buildRoom(world, WH_X, "warehouse");
     // 中間隔間牆（留門口）
-    world.add(box(0.25, 2.6, 3.6, "#e0e4e8", 0, 1.3, -ROOM_D / 2 + 1.8));
-    world.add(box(0.25, 2.6, 3.6, "#e0e4e8", 0, 1.3, ROOM_D / 2 - 1.8));
+    const part = sz(3.6);
+    world.add(box(0.25, 2.6, part, "#e0e4e8", 0, 1.3, -ROOM_D / 2 + part / 2));
+    world.add(box(0.25, 2.6, part, "#e0e4e8", 0, 1.3, ROOM_D / 2 - part / 2));
 
     const chars = new Map<number, Char>();
     stateRef.current = { world, chars, seenEvent: 0, building: new Set() };
@@ -621,7 +627,7 @@ export default function OfficeScene({ agents, events, lastTool }: Props) {
       });
       world.updateMatrixWorld(true);
       if (portrait) camera.position.set(3, 22, 14);
-      else camera.position.set(14, 18, 20);
+      else camera.position.set(7, 19, 21); // 偏正面：兩間並排時畫面比較滿
       camera.lookAt(0, 0, 0);
       controls.target.set(0, 0, 0);
       camera.zoom = 1;
@@ -823,5 +829,5 @@ function setTarget(c: Char, k: StationKey, gid: number) {
   // 同一站好幾個人時錯開
   const off = ((gid * 37) % 5) - 2;
   c.station = k;
-  c.target.set(x + off * 0.45, 0, z + 0.2 + (gid % 2) * 0.35);
+  c.target.set(x + off * 0.7, 0, z + 0.2 + (gid % 2) * 0.6);
 }
