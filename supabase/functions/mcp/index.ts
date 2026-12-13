@@ -65,7 +65,12 @@ const STORE_ID = {
   description: "門市 ID（選填）。不給就是你帳號能看的全部門市。可用 list_my_stores 查。",
 };
 
-const TOOLS = [
+type ToolDef = {
+  name: string; title: string; description: string;
+  inputSchema: Record<string, unknown>; annotations: Record<string, unknown>;
+};
+
+const TOOLS: ToolDef[] = [
   {
     name: "get_guide",
     title: "操作手冊",
@@ -354,8 +359,19 @@ const TOOLS = [
   },
 ].map((t) => ({ ...t, annotations: { readOnlyHint: true, openWorldHint: false } }));
 
+// 系統主動建議（20261213000000）：系統每 30 分鐘自己掃，做成待店長確認的建議
+TOOLS.push({
+  name: "list_suggestions",
+  title: "系統建議（待店長確認）",
+  description:
+    "系統自己找到、等店長確認的事：今天總倉多派可以發互助的貨（aid_surplus）、貨到超過 3 天還沒取可以用 LINE 提醒的單（pickup_reminder）。" +
+    "每次對話開始（讀完 get_guide、set_agent_profile 後）呼叫一次，有的話主動跟店長說，問要不要做；店長決定後用 decide_suggestion。",
+  inputSchema: { type: "object", properties: { store_id: STORE_ID } },
+  annotations: { readOnlyHint: true, openWorldHint: false },
+});
+
 // 會寫入的工具：一定要店長在對話裡明確說好才呼叫
-const WRITE_TOOLS = [
+const WRITE_TOOLS: ToolDef[] = [
   {
     name: "post_aid_surplus",
     title: "把多派的貨發到互助",
@@ -447,6 +463,27 @@ const WRITE_TOOLS = [
   },
 ];
 
+WRITE_TOOLS.push({
+  name: "decide_suggestion",
+  title: "處理系統建議",
+  description:
+    "店長對 list_suggestions 的某一則說好（accept: true）或略過（accept: false）。" +
+    "aid_surplus 說好：先不帶 confirm 拿預覽（will_post 是會發的品項與數量）給店長看，店長同意再同一個 id 加 confirm: true 才會發到互助板。" +
+    "pickup_reminder 說好：回傳 order_nos，接著用 notify_pickup 帶這些訂單號照「預覽 → 店長核對 LINE 名字 → confirm」發。" +
+    "同一則重複呼叫只會做一次（回 already）。",
+  inputSchema: {
+    type: "object",
+    properties: {
+      id: { type: "integer", description: "list_suggestions 的 id" },
+      accept: { type: "boolean", description: "true = 照做；false = 略過" },
+      confirm: { type: "boolean", description: "aid_surplus 說好時：店長已同意預覽 → true 才會真的發" },
+      request_id: { type: "string", format: "uuid", description: "選填；同一則建議本身就只會做一次" },
+    },
+    required: ["id", "accept"],
+  },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+});
+
 const ALL_TOOLS = [...TOOLS, ...WRITE_TOOLS];
 
 const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.name));
@@ -457,7 +494,7 @@ const RECEIPT_TTL_ID = 24 * 3600; // 明確給 request_id：24 小時內同一�
 const RECEIPT_TTL_HASH = 10 * 60; // 沒給：同樣參數 10 分鐘內算重送，之後當成店長真的要再做一次
 
 const INSTRUCTIONS =
-  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
+  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型，再呼叫 list_suggestions 看系統有沒有等店長確認的事（有就主動提）；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
   "工具回錯誤或跳過時先讀 get_guide topic: errors，不要自己下結論說系統壞了。" +
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
   "其他都只能查；會寫入或發訊息的都先不帶 confirm 拿預覽、店長明確同意才加 confirm: true；每件新的事帶一個新的 request_id（UUID），重試用同一個才不會重複發。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
@@ -607,6 +644,17 @@ async function handleMcp(req: Request): Promise<Response> {
           structuredContent: g,
           isError: typeof g.error === "string",
         }));
+      }
+      if (name === "list_suggestions" || name === "decide_suggestion") {
+        const r = (name === "list_suggestions"
+          ? await rpc("mcp_list_suggestions", { p_token: token, p_store_id: args.store_id ?? null })
+          : await rpc("mcp_decide_suggestion", {
+            p_token: token, p_id: args.id, p_accept: args.accept === true,
+            // 略過不需要預覽；說好沒帶 confirm 就只預覽
+            p_confirm: args.accept !== true || args.confirm === true,
+          })) as Record<string, unknown>;
+        if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+        return toolResult(msg.id, r ?? {});
       }
       const reqKey = WRITE_TOOL_NAMES.has(name) ? await requestKey(args) : null;
       if (name === "notify_pickup" || name === "send_line_message") {

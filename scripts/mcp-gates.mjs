@@ -70,7 +70,7 @@ await expect("曝光：寫入工具都要 confirm / request_id", async () => {
   const r = await call("tools/list", {});
   const w = (r.body?.result?.tools ?? []).filter((t) => t.annotations?.readOnlyHint === false && t.name !== "set_agent_profile");
   const bad = w.filter((t) => !t.inputSchema?.properties?.confirm || !t.inputSchema?.properties?.request_id).map((t) => t.name);
-  return { status: r.status, sc: bad.length ? { error: `缺：${bad.join(",")}` } : {}, ok: w.length === 3 && !bad.length };
+  return { status: r.status, sc: bad.length ? { error: `缺：${bad.join(",")}` } : {}, ok: w.length >= 3 && !bad.length };
 }, (r) => r.ok);
 // 5. 預覽不寫入：發互助預覽兩次，結果一樣且都是 preview
 if (mine) {

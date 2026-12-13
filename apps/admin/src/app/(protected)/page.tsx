@@ -1,6 +1,7 @@
 "use client";
 
 import AiOfficeCard from "@/components/ai-office/AiOfficeCard";
+import AgentSuggestionsCard from "@/components/AgentSuggestionsCard";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { getSupabase } from "@/lib/supabase";
@@ -198,6 +199,7 @@ export default function Dashboard() {
           </Link>
         )}
 
+        <AgentSuggestionsCard storeId={storeId ? Number(storeId) : null} />
         <AiOfficeCard />
 
         <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
