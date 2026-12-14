@@ -27,7 +27,7 @@ const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 const VAPID_PUBLIC_KEY = Deno.env.get("VAPID_PUBLIC_KEY") ?? "";
 const VAPID_PRIVATE_KEY = Deno.env.get("VAPID_PRIVATE_KEY") ?? "";
-const ADMIN_URL = (Deno.env.get("MCP_ADMIN_URL") ?? "https://new-erp-admin.vercel.app").replace(/\/+$/, "");
+const ADMIN_URL = (Deno.env.get("MCP_ADMIN_URL") ?? "https://lt-foods.github.io/new_erp").replace(/\/+$/, "");
 const BASE = `${SUPABASE_URL.replace(/\/+$/, "")}/functions/v1/mcp`;
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
