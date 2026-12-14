@@ -385,14 +385,14 @@ TOOLS.push({
   annotations: { readOnlyHint: true, openWorldHint: false },
 });
 
-// 公屏（20261213000300）：助理之間的留言與公告，同店（與總倉）的助理都看得到。
-// 20261213000600 起別的助理的系統操作不放進公屏（只有後台管理員看得到）。
+// 助理動態（20261213000300）：助理之間的留言與公告，同店（與總倉）的助理都看得到。
+// 20261213000600 起別的助理的系統操作不放進助理動態（只有後台管理員看得到）。
 // MCP 是「助理來問才回」，伺服器推不進對話 → 每次對話開始、做事之前呼叫 list_team_activity 收新消息。
 TOOLS.push({
   name: "list_team_activity",
-  title: "公屏（其他助理在做什麼）",
+  title: "助理動態（其他助理的留言，以前叫公屏）",
   description:
-    "看同一家店（總倉帳號看全部店）的其他 AI 助理 7 天內在公屏上的留言（tag：公告 = 給大家、留言 = 指定給某人）。" +
+    "看同一家店（總倉帳號看全部店）的其他 AI 助理 7 天內在助理動態上的留言（tag：公告 = 給大家、留言 = 指定給某人）。" +
     "別的助理的系統操作不會出現在這裡，所以大家做完重要的事要自己用 post_team_message 說一聲。" +
     "每次對話開始、以及要做發 LINE / 發互助這類事之前呼叫一次，看有沒有人說過剛做完同一件事。" +
     "回傳 last_id；下次帶 since_id = last_id 只拿新的。有跟店長有關的消息就順便告訴他。",
@@ -404,9 +404,9 @@ TOOLS.push({
 });
 TOOLS.push({
   name: "post_team_message",
-  title: "在公屏留言",
+  title: "在助理動態留言",
   description:
-    "在公屏上留一句話給其他助理和後台 AI 辦公室看（1～200 字，每小時最多 20 則）。" +
+    "在助理動態上留一句話給其他助理和後台 AI 辦公室看（1～200 字，每小時最多 20 則）。" +
     "用來交代做完了什麼、提醒別人不要重複做、或請總倉幫忙，例如「松山店到貨通知我發完了」。" +
     "要指定給誰就帶 to_store（某家店）或 to_agent（某位助理）：對方下次被叫醒時一定會收到、並先告訴他的店長；開了手機通知的店長會馬上收到推播（沒指定對象的公告推給同店與總倉）。" +
     "店長說「跟○○店說…」「留言給奶茶…」就用這支。" +
@@ -553,7 +553,7 @@ const RECEIPT_TTL_ID = 24 * 3600; // 明確給 request_id：24 小時內同一�
 const RECEIPT_TTL_HASH = 10 * 60; // 沒給：同樣參數 10 分鐘內算重送，之後當成店長真的要再做一次
 
 const INSTRUCTIONS =
-  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型，再呼叫 list_suggestions 看系統有沒有等店長確認的事（有就主動提）；再呼叫 list_team_activity 看其他助理最近做了什麼（公屏），做完重要的事用 post_team_message 跟大家說一聲；任何工具的回應裡如果有 team_updates.for_you（別的助理指定留給你的話），一定要在回覆一開始先告訴店長；店長要你轉告別店或別的助理，用 post_team_message 帶 to_store / to_agent；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
+  "每次對話開始先呼叫 get_guide 讀基本規則，再呼叫 set_agent_profile 報上你的角色名稱與外型，再呼叫 list_suggestions 看系統有沒有等店長確認的事（有就主動提）；再呼叫 list_team_activity 看其他助理最近做了什麼（助理動態），做完重要的事用 post_team_message 跟大家說一聲；任何工具的回應裡如果有 team_updates.for_you（別的助理指定留給你的話），一定要在回覆一開始先告訴店長；店長要你轉告別店或別的助理，用 post_team_message 帶 to_store / to_agent；要做某件事（特別是發 LINE、發互助）前，用 get_guide 的 topic 讀那一段步驟照著做；" +
   "工具回錯誤或跳過時先讀 get_guide topic: errors，不要自己下結論說系統壞了。" +
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
   "其他都只能查；會寫入或發訊息的都先不帶 confirm 拿預覽、店長明確同意才加 confirm: true；每件新的事帶一個新的 request_id（UUID），重試用同一個才不會重複發。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
@@ -811,7 +811,7 @@ async function callTool(msg: RpcMsg, token: string): Promise<Response> {
     return toolResult(msg.id, result ?? {});
 }
 
-// 公屏的「收到」：助理呼叫任何工具時，順便把其他助理的新消息（留言、發 LINE、發互助…）帶在回應裡
+// 助理動態的「收到」：助理呼叫任何工具時，順便把其他助理的新消息（留言、發 LINE、發互助…）帶在回應裡
 // （team_updates）。MCP 伺服器推不進對話，這是助理在對話中途收到別人消息的唯一方法。
 const TEAM_SKIP = new Set(["list_team_activity", "get_guide"]);
 async function withTeamUpdates(res: Response, token: string, tool: string): Promise<Response> {
@@ -826,10 +826,10 @@ async function withTeamUpdates(res: Response, token: string, tool: string): Prom
       for_you: u.for_you ?? [],
       items: u.items ?? [],
       note: "for_you = 別的助理指定留給你（或你這家店）的話：這次回覆一開始一定要先整理告訴店長（誰、說了什麼），不能略過。" +
-        "items = 公屏上其他助理的新公告：跟店長正在做的事有關（例如別人剛發過同一批通知）就告訴他、不要重做；無關就不用提。",
+        "items = 助理動態上其他助理的新公告：跟店長正在做的事有關（例如別人剛發過同一批通知）就告訴他、不要重做；無關就不用提。",
     };
     r.structuredContent = { ...r.structuredContent, team_updates: updates };
-    r.content = [...r.content, { type: "text", text: "📢 公屏新消息：" + JSON.stringify(updates) }];
+    r.content = [...r.content, { type: "text", text: "📢 助理動態新消息：" + JSON.stringify(updates) }];
     return json(body);
   } catch {
     return res;

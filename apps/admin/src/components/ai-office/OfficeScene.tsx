@@ -32,7 +32,7 @@ export type OfficeEvent = {
   text: string;
   ok: boolean;
   at: string;
-  /** message = 助理在公屏上留的話（post_team_message）；action = 做了某件事 */
+  /** message = 助理在助理動態上留的話（post_team_message）；action = 做了某件事 */
   kind?: "action" | "message";
   /** 系統 = 系統操作（只有管理員看得到）；留言 = 指定給某人；公告 = 給大家 */
   tag?: "系統" | "留言" | "公告";

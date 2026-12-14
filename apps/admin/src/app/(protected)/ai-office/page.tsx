@@ -3,7 +3,7 @@
 // AI 辦公室：連上 ERP 的 AI 助理（MCP）畫成 3D 小辦公室，左邊商店、右邊倉庫。
 // 分店帳號的助理在商店，總倉 / 管全部店的帳號在倉庫；每做一件事就走到對應工作站、頭上冒對話框。
 // 名字與外型：助理呼叫 set_agent_profile 帶上來（Muse 的角色名與外型），沒帶就用「店名・App 名」。
-// 資料：rpc_mcp_office（20261212000090，公屏留言 20261213000300，只放留言 + tag 20261213000600）；有新動作才拿（Realtime，20261213000400）。
+// 資料：rpc_mcp_office（20261212000090，助理動態留言 20261213000300，只放留言 + tag 20261213000600）；有新動作才拿（Realtime，20261213000400）。
 
 import dynamic from "next/dynamic";
 import { ago, useOfficeData } from "@/components/ai-office/useOfficeData";
@@ -73,7 +73,7 @@ export default function AiOfficePage() {
           </section>
 
           <section className="flex min-h-0 flex-1 flex-col rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
-            <h2 className="mb-1 text-sm font-semibold">📢 公屏</h2>
+            <h2 className="mb-1 text-sm font-semibold">📢 助理動態</h2>
             <p className="mb-2 text-[11px] text-zinc-500">
               {seeAll
                 ? "助理之間只看得到留言與公告；「系統」是各助理的操作紀錄，只有管理員看得到。"
