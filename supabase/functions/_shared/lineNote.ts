@@ -469,20 +469,43 @@ async function channelToken(client, channelId, verbose) {
 }
 
 // 2026-12-16 起帶照片發文回 code=117「請將LINE更新至最新版本」：linejs 預設的 appVersion 太舊。
-// 只給 post/create、post/update 換新版本號（appVersion 有傳才換），其他請求照舊。
+// 只給 post/create、post/update、照片上傳換新版本號，其他請求照舊。
 const NOTE_POST_APP_VERSION = Deno.env.get("LINE_NOTE_APP_VERSION") || "26.19.2";
 
-function baseHeaders(client, token, appVersion) {
+// 依 client.base.request（從不被改動）算出換成 appVersion 後的 user-agent／x-line-application。
+// systemType = "裝置\t版本\t系統名\t系統版本"，只換第二欄；user-agent 裡的同一個版本號一起換。
+// 每次都從原始 request 算，所以重複呼叫結果相同（冪等）。
+function versionedAgent(client, appVersion) {
   const { userAgent, systemType } = client.base.request;
-  // systemType = "裝置\t版本\t系統名\t系統版本"，只換第二欄；user-agent 裡的同一個版本號一起換
   const parts = String(systemType).split("\t");
   const oldVersion = parts[1];
-  if (appVersion && oldVersion) parts[1] = appVersion;
+  if (!appVersion || !oldVersion) return { userAgent, systemType };
+  parts[1] = appVersion;
+  return { userAgent: String(userAgent).split(oldVersion).join(appVersion), systemType: parts.join("\t") };
+}
+
+// 2026-12-16 #1200 只換 post/create、post/update 的版本號，實測仍 code=117；
+// 改為照片上傳（linejs uploadNoteMedia → obs.line-apps.com）也換。
+// 上傳用 timeline.timelineHeaders（initTimeline 第一次呼叫時建好並快取，帶的是舊版），
+// 所以先 initTimeline() 再改那兩個標頭。⚠ 不動 client.base.request（登入／thrift 照舊）。
+async function useNewVersionForUpload(client, verbose = false) {
+  try {
+    const tl = client.base.timeline;
+    await tl.initTimeline();
+    const { userAgent, systemType } = versionedAgent(client, NOTE_POST_APP_VERSION);
+    tl.timelineHeaders = { ...tl.timelineHeaders, "user-agent": userAgent, "x-line-application": systemType };
+  } catch (e) {
+    log(verbose, "上傳換版本失敗（照舊版上傳）:", e?.message ?? e);
+  }
+}
+
+function baseHeaders(client, token, appVersion) {
+  const { userAgent, systemType } = versionedAgent(client, appVersion);
   return {
     accept: "application/json",
     "content-type": "application/json",
-    "user-agent": appVersion && oldVersion ? String(userAgent).split(oldVersion).join(appVersion) : userAgent,
-    "x-line-application": appVersion && oldVersion ? parts.join("\t") : systemType,
+    "user-agent": userAgent,
+    "x-line-application": systemType,
     "x-line-mid": client.base.profile?.mid ?? "",
     "x-line-access": client.base.authToken,
     "x-line-channeltoken": token,
@@ -781,6 +804,7 @@ export async function createNotePost(client, homeId, { text, images = [], source
   // 圖片上傳走 obs.line-apps.com（linejs 的 uploadNoteMedia），失敗就只發文字，
   // 不要讓整篇貼文因為一張圖掛掉。
   const media = [];
+  if (images.length > 0) await useNewVersionForUpload(client, verbose);
   for (const file of images) {
     try {
       // images 可以是 Uint8Array（當 JPEG）或 { bytes, type } —— PNG 也要能上傳，
@@ -937,6 +961,7 @@ export async function updateNotePost(client, homeId, postId, { text, images = []
   if (!text && images.length === 0) throw new Error("貼文至少要有文字或圖片");
 
   const media = [];
+  if (images.length > 0) await useNewVersionForUpload(client, verbose);
   for (const file of images) {
     try {
       const bytes = file?.bytes ?? file;
