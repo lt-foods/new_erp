@@ -1962,6 +1962,28 @@ Deno.serve(async (req) => {
         });
       } catch (e) { return json({ ok: false, error: String((e as any)?.message ?? e).slice(0, 800) }); }
     }
+    if (action === "square_chat_probe") {
+      // 唯讀：看社群聊天室最近的訊息（分享出去的卡片還在不在），cron secret 也能打。不送任何東西。
+      const client = await clientFor(await loadAccount(Number(body.account_id)));
+      const chat = String(body.chat_mid);
+      const out: any = {};
+      try {
+        const r = await client.base.square.getSquareChat({ squareChatMid: chat });
+        const m = r?.squareChatStatus?.lastMessage?.message;
+        out.last = m ? { id: String(m.id), from: m._from ?? m.from, ct: m.contentType, at: Number(m.createdTime), url: String(m.contentMetadata?.postEndUrl ?? "").slice(0, 120) } : null;
+      } catch (e) { out.last_error = String((e as any)?.message ?? e).slice(0, 300); }
+      try {
+        const r = await client.base.square.fetchSquareChatEvents({ squareChatMid: chat, limit: Math.min(Number(body.limit ?? 100), 200), ...(body.direction ? { direction: Number(body.direction) } : {}) });
+        const evs = (r?.events ?? []) as any[];
+        out.events = evs.map((e) => {
+          const m = e?.payload?.receiveMessage?.squareMessage?.message ?? e?.payload?.sendMessage?.squareMessage?.message;
+          return { type: e?.type, at: Number(e?.createdTime ?? m?.createdTime ?? 0), id: m?.id ? String(m.id) : null, from: m?._from ?? m?.from ?? null, ct: m?.contentType ?? null,
+                   text: m?.text ? String(m.text).slice(0, 40) : null, post: String(m?.contentMetadata?.postEndUrl ?? "").match(/postId=(\d+)/)?.[1] ?? null,
+                   other: m ? undefined : JSON.stringify(e?.payload ?? {}).slice(0, 200) };
+        });
+      } catch (e) { out.events_error = String((e as any)?.message ?? e).slice(0, 300); }
+      return json({ ok: true, ...out });
+    }
     if (action === "note_upload_probe") {
       // 2026-12-16 code=117：只上傳一張圖到 obs 的各條路徑看 LINE 收不收，不發文、不寫任何資料表。cron secret 也能打。
       const cRows = await rest(`line_note_communities?id=eq.${Number(body.community_id)}&select=id,home_id,home_name,account_id`);

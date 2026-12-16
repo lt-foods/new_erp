@@ -1089,6 +1089,14 @@ remind / share 每帳號每分鐘最多 12 則。真的失敗的貼文，後台�
 （`rpc_line_note_requeue_failed`，規則沿用 `rpc_line_note_queue_posts`）。新增任何「一次分享很多則」的路徑，
 一律走 `line_note_jobs` 讓 worker 節流，不要在一支 handler 裡自己迴圈送。
 
+**被限制時，前面剛分享出去的卡片會被 LINE 整批收掉。** 2026-12-16 補分享：4 個帳號以每分鐘 5 則各送 15～25 則後
+同時被擋，送出時都拿得到訊息 id（DB 標 `shared`），但聊天室裡一則都沒有 —— 店家看到的最後一則還是被擋之前的。
+沒被擋的帳號那幾分鐘送的都在。所以：
+- 「後台寫已分享、聊天室沒看到」先查那個帳號是不是被限制過，用 `square_chat_probe`（唯讀，列社群聊天室最近的訊息）
+  看卡片還在不在；`getSquareChat` 的 lastMessage 會指向被收掉的那則，不能拿它當證據。
+- 被收掉的要把那幾篇改回 `share_state='scheduled'` 重排，並把那幾個帳號的 `chat_per_min` 調到 1 再送。
+- ⚠ worker 撞到限制時只會把**當下那筆**退回排隊，前面已標 `shared` 的不會自動退回 —— 還沒補。
+
 ### 記事本工作整排 `status=404 headers=[["server","legy"]]`：LINE 把加密閘道 `/enc` 收掉了，不是帳號掉線
 
 linejs 預設會把帶 JWT 的 talk 請求（登入那趟 `getProfile /S4` 等）包成加密信封打
