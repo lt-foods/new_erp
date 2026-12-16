@@ -262,7 +262,9 @@ const TOOLS: ToolDef[] = [
   {
     name: "search_products",
     title: "商品搜尋",
-    description: "用關鍵字找商品規格（sku_id）、原價、最近一次開團的團號與團購價、本店目前庫存。",
+    description:
+      "用關鍵字找商品規格（sku_id）、零售價（retail_price，賣給客人的價）、分店價（branch_price，店家向總倉進貨的價）、" +
+      "劃線原價（original_price，沒設是 null）、最近一次開團的團號與團購價、本店目前庫存。店長問「售價」「分店價」「多少錢」就用這支。",
     inputSchema: {
       type: "object",
       properties: {
