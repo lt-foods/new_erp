@@ -468,12 +468,21 @@ async function channelToken(client, channelId, verbose) {
   return token;
 }
 
-function baseHeaders(client, token) {
+// 2026-12-16 起帶照片發文回 code=117「請將LINE更新至最新版本」：linejs 預設的 appVersion 太舊。
+// 只給 post/create、post/update 換新版本號（appVersion 有傳才換），其他請求照舊。
+const NOTE_POST_APP_VERSION = Deno.env.get("LINE_NOTE_APP_VERSION") || "26.19.2";
+
+function baseHeaders(client, token, appVersion) {
+  const { userAgent, systemType } = client.base.request;
+  // systemType = "裝置\t版本\t系統名\t系統版本"，只換第二欄；user-agent 裡的同一個版本號一起換
+  const parts = String(systemType).split("\t");
+  const oldVersion = parts[1];
+  if (appVersion && oldVersion) parts[1] = appVersion;
   return {
     accept: "application/json",
     "content-type": "application/json",
-    "user-agent": client.base.request.userAgent,
-    "x-line-application": client.base.request.systemType,
+    "user-agent": appVersion && oldVersion ? String(userAgent).split(oldVersion).join(appVersion) : userAgent,
+    "x-line-application": appVersion && oldVersion ? parts.join("\t") : systemType,
     "x-line-mid": client.base.profile?.mid ?? "",
     "x-line-access": client.base.authToken,
     "x-line-channeltoken": token,
@@ -497,7 +506,7 @@ const routeCache = new Map();
  * `https://${client.request.endpoint}/…`，而 endpoint 預設是 legy.line-apps.com
  * （LEGY 加密閘道，不吃這種純 HTTPS JSON），直接丟 `fetch failed`。
  */
-export async function noteRequest(client, homeId, path, params, { method = "GET", lhm, body, verbose = false } = {}) {
+export async function noteRequest(client, homeId, path, params, { method = "GET", lhm, body, appVersion, verbose = false } = {}) {
   const qs = new URLSearchParams(Object.fromEntries(Object.entries(params ?? {}).filter(([, v]) => v !== undefined && v !== null && v !== "")));
   const tryOne = async (host, prefix, channelId) => {
     const token = await channelToken(client, channelId, verbose);
@@ -506,7 +515,7 @@ export async function noteRequest(client, homeId, path, params, { method = "GET"
       method,
       // x-lhm 預設跟著 HTTP method，但不是每支都一樣 —— post/delete.json 是 POST 卻要送 GET
       // （linejs 的 deletePost/getPost 都這樣，create 才是 POST）。要不一樣就用 lhm 指定。
-      headers: { ...baseHeaders(client, token), "x-lhm": lhm ?? method },
+      headers: { ...baseHeaders(client, token, appVersion), "x-lhm": lhm ?? method },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const text = await res.text();
@@ -811,7 +820,7 @@ export async function createNotePost(client, homeId, { text, images = [], source
     },
   };
   const res = await noteRequest(client, homeId, "/api/v57/post/create.json",
-    { homeId, sourceType: sourceType ?? "TALKROOM" }, { method: "POST", body, verbose });
+    { homeId, sourceType: sourceType ?? "TALKROOM" }, { method: "POST", body, appVersion: NOTE_POST_APP_VERSION, verbose });
   log(verbose, "createPost →", JSON.stringify(res).slice(0, 500));
   if (!res || res.code !== 0) {
     throw new Error(`發文失敗：code=${res?.code} ${res?.message ?? ""}\n${JSON.stringify(res).slice(0, 800)}`);
@@ -959,7 +968,7 @@ export async function updateNotePost(client, homeId, postId, { text, images = []
     },
   };
   const res = await noteRequest(client, homeId, "/api/v57/post/update.json",
-    { homeId }, { method: "POST", body, verbose });
+    { homeId }, { method: "POST", body, appVersion: NOTE_POST_APP_VERSION, verbose });
   log(verbose, "updatePost →", JSON.stringify(res).slice(0, 500));
   if (!res || res.code !== 0) {
     throw new Error(`更新貼文失敗：code=${res?.code} ${res?.message ?? ""}\n${JSON.stringify(res).slice(0, 800)}`);
