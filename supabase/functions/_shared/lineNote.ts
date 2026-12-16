@@ -468,8 +468,9 @@ async function channelToken(client, channelId, verbose) {
   return token;
 }
 
-// 2026-12-16 起帶照片發文回 code=117「請將LINE更新至最新版本」：linejs 預設的 appVersion 太舊。
-// 只給 post/create、post/update、照片上傳換新版本號，其他請求照舊。
+// 2026-12-16 起帶照片發文回 code=117「請將LINE更新至最新版本」。當下以為是 linejs 預設的 appVersion 太舊，
+// 給 post/create、post/update、照片上傳換了新版本號（#1200、#1201）—— 都沒用，真正原因在照片的存放區
+// （見下面 uploadNoteImage）。版本號留著沒拿掉：新存放區＋新版本號是實測發得出去的組合，沒有單獨驗過舊版本號。
 const NOTE_POST_APP_VERSION = Deno.env.get("LINE_NOTE_APP_VERSION") || "26.19.2";
 
 // 依 client.base.request（從不被改動）算出換成 appVersion 後的 user-agent／x-line-application。
@@ -515,6 +516,117 @@ export async function uploadNoteImageWithVersion(client, data: Blob) {
     throw new Error(`Note media upload failed (myhome/h): HTTP ${res.status}`);
   }
   return { objId: oid, objHash: res.headers?.get?.("x-obs-hash") ?? "" };
+}
+
+// 2026-12-16 code=117 的真正原因：LINE 不再收「舊存放區（myhome/h）」的照片當記事本附件。
+// 換版本號（#1200、#1201）沒用 —— 舊存放區照樣上傳成功（201），是 post/create 看到附件在舊區就回 117。
+// 真人 App 的貼文附件長這樣：{ serviceName: "opennote"（社群）／"privnote"（群組）, obsNamespace: "post",
+// objectId: 伺服器給的那串 base64（cj0t…） }。實測（社群、社群記事本 channel token）：
+//   POST obs.line-apps.com/r/opennote/post/<自選 oid> → 201，x-obs-oid 回伺服器給的 id（不是自選那個）
+//   同一個請求換成 timeline channel token（1341209850）或只帶 x-line-access → 401
+// 所以 channel token 一定要用「這個 homeId 探路記住的那個 channel」，不能用 linejs 的 timelineHeaders 那把。
+function noteMediaService(homeId) {
+  const first = String(homeId)[0];
+  return first === "s" || first === "m" ? "opennote" : "privnote";
+}
+
+/**
+ * 上傳一張記事本照片，回可以直接放進 contents.media 的那一項。
+ * 先走新存放區；不通（例：群組的 channel 不對）才退回舊存放區 —— 舊的那種 LINE 可能照樣回 117，
+ * 但至少錯誤會留在發文那一步，不會靜靜變成沒有圖的貼文。
+ * ⚠ 呼叫前要先探過路（noteGet list），routeCache 才有這個 homeId 的 channel。
+ */
+export async function uploadNoteImage(client, homeId, data: Blob, verbose = false) {
+  const tl = client.base.timeline;
+  await tl.initTimeline(); // 只借用它的標頭樣板（唯讀）
+  const route = routeCache.get(homeId);
+  const svc = noteMediaService(homeId);
+  if (route) {
+    try {
+      const oid = crypto.randomUUID().replaceAll("-", "");
+      const contentType = data.type === "image/png" ? "image/png" : "image/jpeg";
+      const body = new Blob([data], { type: contentType });
+      const { userAgent, systemType } = versionedAgent(client, NOTE_POST_APP_VERSION);
+      const res = await client.base.fetch(`https://obs.line-apps.com/r/${svc}/post/${oid}`, {
+        method: "POST",
+        headers: {
+          ...tl.timelineHeaders,
+          "user-agent": userAgent,
+          "x-line-application": systemType,
+          "x-line-channeltoken": await channelToken(client, route.channelId, verbose),
+          "content-type": contentType,
+          "content-length": String(body.size),
+          "x-obs-params": btoa(JSON.stringify({ name: `${oid}.${contentType === "image/png" ? "png" : "jpg"}`, oid, type: "image", ver: "2.0" })),
+        },
+        body,
+      });
+      await res.body?.cancel?.().catch(() => {});
+      const objectId = res.headers?.get?.("x-obs-oid");
+      if (res.status === 201 && objectId) {
+        return { objectId, type: "PHOTO", obsFace: "[]", serviceName: svc, obsNamespace: "post" };
+      }
+      log(true, `新存放區上傳失敗（${svc}/post HTTP ${res.status}），退回舊存放區`);
+    } catch (e) {
+      log(true, `新存放區上傳失敗（${svc}/post：${e?.message ?? e}），退回舊存放區`);
+    }
+  } else {
+    log(true, "沒有探到路由，照片退回舊存放區上傳");
+  }
+  const { objId } = await uploadNoteImageWithVersion(client, data);
+  return { objectId: objId, type: "PHOTO", obsFace: "[]" };
+}
+
+/**
+ * 唯讀探測（2026-12-16 code=117）：同一張圖對 obs 的各種上傳路徑各傳一次，只回 HTTP 狀態與 x-obs-* 標頭。
+ * 只上傳、不發文 —— 沒被貼文引用的物件在 LINE 上誰也看不到。
+ */
+export async function probeNoteUpload(client, homeId, file: { bytes: Uint8Array; type: string }, opts: any = {}) {
+  const tl = client.base.timeline;
+  await tl.initTimeline();
+  try { await noteGet(client, homeId, "/api/v57/post/list.json", { homeId, sourceType: "TALKROOM", likeLimit: "0", commentLimit: "0" }); } catch { /* 探路失敗照樣試 */ }
+  const route = routeCache.get(homeId) ?? null;
+  const { userAgent, systemType } = versionedAgent(client, opts.appVersion ?? NOTE_POST_APP_VERSION);
+  const ver = { "user-agent": userAgent, "x-line-application": systemType };
+  const talk = { ...client.base.request.getHeader("POST"), ...ver };
+  delete talk.Host; delete talk.accept; delete talk["accept-encoding"];
+  const headerSets: Record<string, any> = {
+    tl: { ...tl.timelineHeaders, ...ver },
+    talk,
+  };
+  if (route) headerSets.route = { ...tl.timelineHeaders, ...ver, "x-line-channeltoken": await channelToken(client, route.channelId, false) };
+  const first = String(homeId)[0];
+  const svcs = opts.svcs ?? (first === "c" ? ["privnote", "opennote"] : ["opennote", "privnote"]);
+  const contentType = file.type || "image/jpeg";
+  const ext = contentType === "image/png" ? "png" : "jpg";
+  const out: any[] = [];
+  const one = async (label: string, url: string, hs: string, params: Record<string, unknown>) => {
+    try {
+      const body = new Blob([file.bytes], { type: contentType });
+      const res = await client.base.fetch(url, {
+        method: "POST",
+        headers: { ...headerSets[hs], "content-type": contentType, "content-length": String(body.size), "x-obs-params": btoa(JSON.stringify(params)) },
+        body,
+      });
+      const hdr: Record<string, string> = {};
+      res.headers.forEach((v, k) => { if (/^x-(obs|line)/i.test(k)) hdr[k] = String(v).slice(0, 200); });
+      out.push({ label, hs, url: url.replace("https://obs.line-apps.com", ""), status: res.status, hdr, body: (await res.text()).slice(0, 300) });
+    } catch (e) {
+      out.push({ label, hs, url, error: String(e?.message ?? e).slice(0, 200) });
+    }
+  };
+  const newOid = () => crypto.randomUUID().replaceAll("-", "");
+  const want = (label: string) => !opts.only || opts.only.includes(label);
+  for (const hs of Object.keys(headerSets)) {
+    if (opts.headerSets && !opts.headerSets.includes(hs)) continue;
+    if (want("legacy")) { const oid = newOid(); await one("legacy", "https://obs.line-apps.com/myhome/h/upload.nhn", hs, { name: `${oid}.${ext}`, oid, type: "image", ver: "2.0" }); }
+    for (const svc of svcs) {
+      const extra = opts.extraParams ?? {};
+      if (want("r")) await one(`r/${svc}`, `https://obs.line-apps.com/r/${svc}/post`, hs, { name: `${newOid()}.${ext}`, type: "image", ver: "2.0", ...extra });
+      if (want("r_oid")) { const oid = newOid(); await one(`r/${svc}/oid`, `https://obs.line-apps.com/r/${svc}/post/${oid}`, hs, { name: `${oid}.${ext}`, oid, type: "image", ver: "2.0", ...extra }); }
+      if (want("nhn")) { const oid = newOid(); await one(`nhn/${svc}`, `https://obs.line-apps.com/${svc}/post/upload.nhn`, hs, { name: `${oid}.${ext}`, oid, type: "image", ver: "2.0", ...extra }); }
+    }
+  }
+  return { route, systemType, bytes: file.bytes.byteLength, contentType, results: out };
 }
 
 function baseHeaders(client, token, appVersion) {
@@ -819,8 +931,16 @@ export async function downloadNoteImage(
 export async function createNotePost(client, homeId, { text, images = [], sourceType, verbose = false } = {}) {
   if (!text && images.length === 0) throw new Error("貼文至少要有文字或圖片");
 
-  // 圖片上傳走 obs.line-apps.com（linejs 的 uploadNoteMedia），失敗就只發文字，
-  // 不要讓整篇貼文因為一張圖掛掉。
+  // 先打一次 list 把路由（host/prefix/channel）探出來並記住，create 才不會在探路
+  // 的過程中對不同前綴各發一篇（重複貼文）。照片上傳也要用探到的那個 channel，所以排在上傳之前。
+  try {
+    await noteGet(client, homeId, "/api/v57/post/list.json",
+      { homeId, sourceType: sourceType ?? "TALKROOM", likeLimit: "0", commentLimit: "0" }, verbose);
+  } catch (e) {
+    log(verbose, "探路用的 list 失敗（照樣試發文）:", e?.message ?? e);
+  }
+
+  // 圖片上傳失敗就跳過那一張，不要讓整篇貼文因為一張圖掛掉。
   const media = [];
   for (const file of images) {
     try {
@@ -828,21 +948,12 @@ export async function createNotePost(client, homeId, { text, images = [], source
       // 宣告錯的 MIME 會被 obs 退掉。
       const bytes = file?.bytes ?? file;
       const type = file?.type || "image/jpeg";
-      const { objId } = await uploadNoteImageWithVersion(client, new Blob([bytes], { type }));
-      media.push({ objectId: objId, type: "PHOTO", obsFace: "[]" });
-      log(verbose, `uploaded <${(file?.bytes ?? file).byteLength} bytes, ${type}> → ${objId}`);
+      const item = await uploadNoteImage(client, homeId, new Blob([bytes], { type }), verbose);
+      media.push(item);
+      log(verbose, `uploaded <${bytes.byteLength} bytes, ${type}> → ${item.serviceName ?? "myhome"} ${item.objectId}`);
     } catch (e) {
       log(true, `圖片上傳失敗，這張跳過：${e?.message ?? e}`);
     }
-  }
-
-  // 先打一次 list 把路由（host/prefix/channel）探出來並記住，create 才不會在探路
-  // 的過程中對不同前綴各發一篇（重複貼文）。
-  try {
-    await noteGet(client, homeId, "/api/v57/post/list.json",
-      { homeId, sourceType: sourceType ?? "TALKROOM", likeLimit: "0", commentLimit: "0" }, verbose);
-  } catch (e) {
-    log(verbose, "探路用的 list 失敗（照樣試發文）:", e?.message ?? e);
   }
 
   // ⚠ 不要帶 textStyle（linejs 的 createPost 會塞 backgroundColor）：2026-09-18 起 LINE 對它回
@@ -977,25 +1088,25 @@ export async function updateNotePost(client, homeId, postId, { text, images = []
   if (!postId) throw new Error("沒有貼文 id，無法更新");
   if (!text && images.length === 0) throw new Error("貼文至少要有文字或圖片");
 
-  const media = [];
-  for (const file of images) {
-    try {
-      const bytes = file?.bytes ?? file;
-      const type = file?.type || "image/jpeg";
-      const { objId } = await uploadNoteImageWithVersion(client, new Blob([bytes], { type }));
-      media.push({ objectId: objId, type: "PHOTO", obsFace: "[]" });
-      log(verbose, `uploaded <${(file?.bytes ?? file).byteLength} bytes, ${type}> → ${objId}`);
-    } catch (e) {
-      log(true, `圖片上傳失敗，這張跳過：${e?.message ?? e}`);
-    }
-  }
-
-  // 先用唯讀 list 探路（理由同 createNotePost / deleteNotePost）
+  // 先用唯讀 list 探路（理由同 createNotePost / deleteNotePost）；照片上傳要用探到的 channel，所以排在上傳之前
   try {
     await noteGet(client, homeId, "/api/v57/post/list.json",
       { homeId, sourceType: sourceType ?? "TALKROOM", likeLimit: "0", commentLimit: "0" }, verbose);
   } catch (e) {
     log(verbose, "探路用的 list 失敗（照樣試更新）:", e?.message ?? e);
+  }
+
+  const media = [];
+  for (const file of images) {
+    try {
+      const bytes = file?.bytes ?? file;
+      const type = file?.type || "image/jpeg";
+      const item = await uploadNoteImage(client, homeId, new Blob([bytes], { type }), verbose);
+      media.push(item);
+      log(verbose, `uploaded <${bytes.byteLength} bytes, ${type}> → ${item.serviceName ?? "myhome"} ${item.objectId}`);
+    } catch (e) {
+      log(true, `圖片上傳失敗，這張跳過：${e?.message ?? e}`);
+    }
   }
 
   const body = {
