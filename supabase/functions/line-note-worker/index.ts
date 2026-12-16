@@ -26,7 +26,7 @@ import QRCode from "npm:qrcode@1.5.4";
 import { corsHeaders } from "../_shared/cors.ts";
 import {
   clientFromToken, createNoteComment, createNotePost, deleteNotePost, downloadNoteImage, likeComment, type LineCredential, listComments, listHomes,
-  listPosts, loginByQr, readCredential, readE2EEKeys, listChatMessages, groupChatPosts, downloadChatImage, resolveShareChatMid, sendChatText, sharePostToChat, unsendChatMessage, updateNotePost, whoami,
+  listPosts, loginByQr, probeNoteUpload, readCredential, readE2EEKeys, listChatMessages, groupChatPosts, downloadChatImage, resolveShareChatMid, sendChatText, sharePostToChat, unsendChatMessage, updateNotePost, whoami,
 } from "../_shared/lineNote.ts";
 import { extractPostTag, matchCampaign, normalizeForMatch, normalizeParseConfig, parseNoteComment, postTitle } from "../_shared/lineNoteParse.ts";
 import { buildShopLink, renderPostText, TZ } from "../_shared/lineNoteRender.ts";
@@ -1960,6 +1960,19 @@ Deno.serve(async (req) => {
           types: msgs.reduce((acc: any, m: any) => { const t = String(m.contentType); acc[t] = (acc[t] ?? 0) + 1; return acc; }, {}),
           posts: groups.slice(-8).map((g) => ({ id: g.postId, at: g.createdAt, images: g.images.length, text: g.text.slice(0, 160) })),
         });
+      } catch (e) { return json({ ok: false, error: String((e as any)?.message ?? e).slice(0, 800) }); }
+    }
+    if (action === "note_upload_probe") {
+      // 2026-12-16 code=117：只上傳一張圖到 obs 的各條路徑看 LINE 收不收，不發文、不寫任何資料表。cron secret 也能打。
+      const cRows = await rest(`line_note_communities?id=eq.${Number(body.community_id)}&select=id,home_id,home_name,account_id`);
+      const c = cRows?.[0];
+      if (!c) return json({ error: "找不到這個社群" }, 404);
+      try {
+        const payload = await rpc("rpc_line_note_post_payload", { p_post_id: Number(body.post_id) });
+        const images = payload ? await collectPostImages(payload) : [];
+        if (!images.length) return json({ ok: false, error: "這篇貼文沒有可用的圖" });
+        const client = await clientFor(await loadAccount(Number(c.account_id)));
+        return json({ ok: true, home: c.home_name, ...(await probeNoteUpload(client, c.home_id, images[0], body.opts ?? {})) });
       } catch (e) { return json({ ok: false, error: String((e as any)?.message ?? e).slice(0, 800) }); }
     }
     if (action === "note_media_probe") {

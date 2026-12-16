@@ -1114,6 +1114,25 @@ linejs 預設會把帶 JWT 的 talk 請求（登入那趟 `getProfile /S4` 等�
 - `Deno.createHttpClient({ localAddress })` 在 Deno 2.1.4（線上 edge-runtime 1.79 對應的版本）實測被忽略、
   亂填也不報錯 —— 哪天真的要強制 IPv4，不能靠它。
 
+### 記事本發文整排 `code=117「請將LINE更新至最新版本」`：照片傳錯存放區，不是版本號
+
+2026-12-16 08:00 起帶照片的記事本貼文全部被退（當天 270 篇 × 重試共 544 次），文字、讀留言、分享都正常。
+LINE 不再收「舊存放區（`myhome/h`，linejs 的 `uploadNoteMedia`）」的照片當附件 —— 上傳本身照樣 201，
+是 `post/create.json` 看到附件在舊區才回 117。真人 App 的附件是
+`{ serviceName: "opennote"（社群）／"privnote"（群組）, obsNamespace: "post", objectId: 伺服器給的 cj0t… }`。
+
+- 修法（`_shared/lineNote.ts` 的 `uploadNoteImage`）：`POST obs.line-apps.com/r/opennote/post/<自選 oid>`，
+  **channel token 要用該社群探路記住的那個**（社群記事本 `1657618623`）；用 linejs `timelineHeaders` 那把
+  （`1341209850`）或只帶登入憑證都是 401。回應的 `x-obs-oid` 才是要放進貼文的 id（不是自選那個），
+  附件要帶 `serviceName`／`obsNamespace`。寬高 LINE 自己會補。群組（`privnote`）沒有實測過，不通會退回舊路徑。
+- **前兩次修法（#1200、#1201）都在換版本號，部署兩次都沒用。** 錯誤訊息寫「請更新 LINE」不等於它在看版本號。
+  該先做的是拿**真人當天發的貼文**跟我們發的逐欄比（`note_media_probe` 帶 `post_id` 會吐整包 contents），
+  差異一眼就看得到。再用 `note_upload_probe`（只上傳、不發文，社群裡不會出現任何東西）一次試完各條路徑。
+- 驗證：拿一篇失敗的貼文重新排隊實發（`rpc_line_note_queue_posts(團, ARRAY[社群])`），成功後讀回來看
+  附件的 `serviceName`。`opennote` 的檔案從外面直接抓是 401（真人發的也一樣），不能拿「抓不抓得到圖」當判準。
+- ⚠ 連帶：商品頁「從 LINE 記事本挑影片」存的 `obs.line-scdn.net/r/opennote/post/…` 12/16 實測也變 401
+  （11/22 還是公開的）。那些影片小視窗很可能已經播不出來，還沒處理。
+
 ### 在 LINE 內建瀏覽器裡，絕對不要把使用者導去 `access.line.me`
 
 LINE 官方明講「LIFF browser 內的 LINE Login 授權請求行為不保證」，實際結果是
