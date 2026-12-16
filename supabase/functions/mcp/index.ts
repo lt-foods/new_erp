@@ -221,6 +221,26 @@ const TOOLS: ToolDef[] = [
     inputSchema: { type: "object", properties: { store_id: STORE_ID } },
   },
   {
+    name: "arrival_margin",
+    title: "到貨毛利",
+    description:
+      "本店某段日期（預設今天，可給 date 或 date_from / date_to，最多 31 天，可以是未來）的到貨毛利，分三段：" +
+      "received＝已收貨（實收件數）；in_transit＝總倉已出貨、還沒收貨（區間含今天或以後才有）；" +
+      "expected＝還沒出貨的開團訂單（區間在今天以後才有：預計到貨日在區間內的團，加上最近 7 天已結單的團，後者沒有確切到貨日，要跟店長講清楚）。" +
+      "每段有件數、分店價合計、售價合計、毛利與毛利率，total 是三段加總。" +
+      "店長問「今天到貨毛利」「明天、這幾天會到多少、能賺多少」用這支。價格是目前生效的價，毛利是帳面估算（全部賣掉的情況）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        store_id: STORE_ID,
+        date: { type: "string", format: "date", description: "單一天 YYYY-MM-DD（選填，預設今天）" },
+        date_from: { type: "string", format: "date", description: "區間開始 YYYY-MM-DD（選填）" },
+        date_to: { type: "string", format: "date", description: "區間結束 YYYY-MM-DD（選填）" },
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
     name: "sales_summary",
     title: "每日業績",
     description:
