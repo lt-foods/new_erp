@@ -473,8 +473,7 @@ async function channelToken(client, channelId, verbose) {
 const NOTE_POST_APP_VERSION = Deno.env.get("LINE_NOTE_APP_VERSION") || "26.19.2";
 
 // 依 client.base.request（從不被改動）算出換成 appVersion 後的 user-agent／x-line-application。
-// systemType = "裝置\t版本\t系統名\t系統版本"，只換第二欄；user-agent 裡的同一個版本號一起換。
-// 每次都從原始 request 算，所以重複呼叫結果相同（冪等）。
+// systemType = "裝置\t版本\t系統名\t系統版本"，只換第二欄；user-agent 裡第一個符合的同一個版本號一起換。
 function versionedAgent(client, appVersion) {
   const { userAgent, systemType } = client.base.request;
   const parts = String(systemType).split("\t");
@@ -484,42 +483,38 @@ function versionedAgent(client, appVersion) {
   return { userAgent: String(userAgent).replace(oldVersion, () => appVersion), systemType: parts.join("\t") };
 }
 
-// 2026-12-16 #1200 只換 post/create、post/update 的版本號，實測仍 code=117；
-// 改為照片上傳（linejs uploadNoteMedia → obs.line-apps.com）也換。
-// 上傳用 timeline.timelineHeaders（initTimeline 第一次呼叫時建好並快取，帶的是舊版），
-// 所以先 initTimeline() 再改那兩個標頭。⚠ 不動 client.base.request（登入／thrift 照舊）。
-// 只在上傳期間換：回傳 restore()，呼叫端要在 finally 呼叫，把 timelineHeaders 還原成舊版物件，
-// 免得同一個 client 之後別的 timeline 呼叫也變新版。
-// 同一個 client 可能有多個上傳同時進行（Deno.serve 同時處理多個請求、clients 是模組共用），
-// 所以用計數：第一個進來才存原物件並換上去，最後一個離開才還原（且只在目前標頭仍是我們換上去那份時）。
-const uploadSwap = new WeakMap();
-async function useNewVersionForUpload(client, verbose = false) {
-  const noop = () => {};
-  try {
-    const tl = client.base.timeline;
-    await tl.initTimeline();
-    let st = uploadSwap.get(tl);
-    if (!st) {
-      const orig = tl.timelineHeaders;
-      const { userAgent, systemType } = versionedAgent(client, NOTE_POST_APP_VERSION);
-      const mine = { ...orig, "user-agent": userAgent, "x-line-application": systemType };
-      st = { count: 0, orig, mine };
-      uploadSwap.set(tl, st);
-      tl.timelineHeaders = mine;
-    }
-    st.count++;
-    let done = false;
-    return () => {
-      if (done) return;
-      done = true;
-      if (--st.count > 0) return;
-      uploadSwap.delete(tl);
-      if (tl.timelineHeaders === st.mine) tl.timelineHeaders = st.orig;
-    };
-  } catch (e) {
-    log(verbose, "上傳換版本失敗（照舊版上傳）:", e?.message ?? e);
-    return noop;
+// 2026-12-16 #1200 只換 post/create、post/update 的版本號，實測帶照片仍 code=117；改為照片上傳也換。
+// linejs 的 timeline.uploadNoteMedia 用 timeline.timelineHeaders（initTimeline 第一次呼叫時以舊版建好並快取，
+// 同 client 共用），所以這裡不呼叫它、也不去改 timelineHeaders（改了會影響同 client 其他請求／並行上傳），
+// 而是逐行照 linejs 3.5.0 的 uploadNoteMedia＋#uploadObjNhn 自己送，只是標頭用複製出來的新物件。
+// ⚠ 不動 client.base.request（登入／thrift 照舊）。
+export async function uploadNoteImageWithVersion(client, data: Blob) {
+  const tl = client.base.timeline;
+  await tl.initTimeline(); // 取得 timelineToken、timelineHeaders（只讀，不改）
+  // 原版用 md5(`${mid}-${Date.now()}`)；objId 只是用戶端自選的唯一值（32 位 hex），
+  // Edge 上不依賴 node:crypto，改用 randomUUID 去掉橫線（同樣 32 位 hex，且同毫秒也不會撞）。
+  const oid = crypto.randomUUID().replaceAll("-", "");
+  const type = "image"; // 原版：video 才是 mp4，這裡只上傳圖片
+  const params = { name: `${oid}.jpg`, oid, type, ver: "2.0" };
+  const contentType = "image/jpeg"; // 原版寫死，不看 Blob 的 type
+  const body = new Blob([data], { type: contentType });
+  const { userAgent, systemType } = versionedAgent(client, NOTE_POST_APP_VERSION);
+  const res = await client.base.fetch("https://obs.line-apps.com/myhome/h/upload.nhn", {
+    method: "POST",
+    headers: {
+      ...tl.timelineHeaders,
+      "user-agent": userAgent,
+      "x-line-application": systemType,
+      "content-type": contentType,
+      "content-length": String(body.size),
+      "x-obs-params": btoa(JSON.stringify(params)),
+    },
+    body,
+  });
+  if (res.status !== 201) {
+    throw new Error(`Note media upload failed (myhome/h): HTTP ${res.status}`);
   }
+  return { objId: oid, objHash: res.headers?.get?.("x-obs-hash") ?? "" };
 }
 
 function baseHeaders(client, token, appVersion) {
@@ -827,23 +822,18 @@ export async function createNotePost(client, homeId, { text, images = [], source
   // 圖片上傳走 obs.line-apps.com（linejs 的 uploadNoteMedia），失敗就只發文字，
   // 不要讓整篇貼文因為一張圖掛掉。
   const media = [];
-  const restoreHeaders = images.length > 0 ? await useNewVersionForUpload(client, verbose) : () => {};
-  try {
-    for (const file of images) {
-      try {
-        // images 可以是 Uint8Array（當 JPEG）或 { bytes, type } —— PNG 也要能上傳，
-        // 宣告錯的 MIME 會被 obs 退掉。
-        const bytes = file?.bytes ?? file;
-        const type = file?.type || "image/jpeg";
-        const { objId } = await client.base.timeline.uploadNoteMedia("image", new Blob([bytes], { type }));
-        media.push({ objectId: objId, type: "PHOTO", obsFace: "[]" });
-        log(verbose, `uploaded <${(file?.bytes ?? file).byteLength} bytes, ${type}> → ${objId}`);
-      } catch (e) {
-        log(true, `圖片上傳失敗，這張跳過：${e?.message ?? e}`);
-      }
+  for (const file of images) {
+    try {
+      // images 可以是 Uint8Array（當 JPEG）或 { bytes, type } —— PNG 也要能上傳，
+      // 宣告錯的 MIME 會被 obs 退掉。
+      const bytes = file?.bytes ?? file;
+      const type = file?.type || "image/jpeg";
+      const { objId } = await uploadNoteImageWithVersion(client, new Blob([bytes], { type }));
+      media.push({ objectId: objId, type: "PHOTO", obsFace: "[]" });
+      log(verbose, `uploaded <${(file?.bytes ?? file).byteLength} bytes, ${type}> → ${objId}`);
+    } catch (e) {
+      log(true, `圖片上傳失敗，這張跳過：${e?.message ?? e}`);
     }
-  } finally {
-    restoreHeaders();
   }
 
   // 先打一次 list 把路由（host/prefix/channel）探出來並記住，create 才不會在探路
@@ -988,21 +978,16 @@ export async function updateNotePost(client, homeId, postId, { text, images = []
   if (!text && images.length === 0) throw new Error("貼文至少要有文字或圖片");
 
   const media = [];
-  const restoreHeaders = images.length > 0 ? await useNewVersionForUpload(client, verbose) : () => {};
-  try {
-    for (const file of images) {
-      try {
-        const bytes = file?.bytes ?? file;
-        const type = file?.type || "image/jpeg";
-        const { objId } = await client.base.timeline.uploadNoteMedia("image", new Blob([bytes], { type }));
-        media.push({ objectId: objId, type: "PHOTO", obsFace: "[]" });
-        log(verbose, `uploaded <${(file?.bytes ?? file).byteLength} bytes, ${type}> → ${objId}`);
-      } catch (e) {
-        log(true, `圖片上傳失敗，這張跳過：${e?.message ?? e}`);
-      }
+  for (const file of images) {
+    try {
+      const bytes = file?.bytes ?? file;
+      const type = file?.type || "image/jpeg";
+      const { objId } = await uploadNoteImageWithVersion(client, new Blob([bytes], { type }));
+      media.push({ objectId: objId, type: "PHOTO", obsFace: "[]" });
+      log(verbose, `uploaded <${(file?.bytes ?? file).byteLength} bytes, ${type}> → ${objId}`);
+    } catch (e) {
+      log(true, `圖片上傳失敗，這張跳過：${e?.message ?? e}`);
     }
-  } finally {
-    restoreHeaders();
   }
 
   // 先用唯讀 list 探路（理由同 createNotePost / deleteNotePost）
