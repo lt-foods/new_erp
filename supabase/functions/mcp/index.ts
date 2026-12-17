@@ -344,7 +344,7 @@ const TOOLS: ToolDef[] = [
     name: "find_members",
     title: "找會員",
     description: "直接從會員資料找人（不經訂單）：比對會員名稱、LINE 名稱、會員編號，或手機號碼末幾碼（4 碼以上純數字）。" +
-      "只找本店的會員（主門市、本店官方帳號好友或在本店下過單）。回 member_no、遮過數字的會員名稱、本店官方帳號的 LINE 名字、是否為好友；不回電話等個資。" +
+      "只找本店的會員（主門市、本店官方帳號好友或在本店下過單）。回 member_no、遮過數字的會員名稱、本店官方帳號的 LINE 名字、是否為好友；不回電話等個資（店長的帳號例外：多回手機後 6 碼 phone_last6，給店長認人用）。" +
       "要發 LINE 給某位客人時先用這支找人，把 line_name 給店長確認是哪一位，再用 member_no 呼叫 send_line_message。",
     inputSchema: {
       type: "object",
@@ -359,7 +359,7 @@ const TOOLS: ToolDef[] = [
   {
     name: "find_customer_orders",
     title: "找客人的單",
-    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。只回訂單號、會員編號、遮過數字的暱稱與該店 LINE 名字，不提供電話、姓名等個資。同一個暱稱可能是好幾位不同會員；要找人發 LINE 請改用 find_members。",
+    description: "用客人暱稱、LINE 名稱或會員編號找本店的訂單與還沒取的品項 / 金額。預設只列還沒結的單。只回訂單號、會員編號、遮過數字的暱稱與該店 LINE 名字，不提供電話、姓名等個資（店長的帳號例外：members 多回手機後 6 碼 phone_last6）。同一個暱稱可能是好幾位不同會員；要找人發 LINE 請改用 find_members。",
     inputSchema: {
       type: "object",
       properties: {
@@ -580,7 +580,7 @@ const INSTRUCTIONS =
   "這是「團購 ERP 助理」的工具。除了 post_aid_surplus（多派的貨發到互助板）、notify_pickup / send_line_message（用店家 LINE 官方帳號發訊息），" +
   "其他都只能查；會寫入或發訊息的都先不帶 confirm 拿預覽、店長明確同意才加 confirm: true；每件新的事帶一個新的 request_id（UUID），重試用同一個才不會重複發。要聯絡客人一律用 notify_pickup / send_line_message，不要從其他管道直接發 LINE。要找某位客人用 find_members（直接查會員），不要從訂單暱稱猜人：同一個暱稱可能是不同會員；發送前把預覽裡的 LINE 名字給店長確認。" +
   "資料是繁體中文，時間都是台北時間。" +
-  "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有遮過數字的暱稱、會員編號與訂單號；不提供也不要嘗試取得客人的電話、姓名、地址等個資。" +
+  "回答店主時講結論和要他做的事，不要貼原始 JSON。客人只有遮過數字的暱稱、會員編號與訂單號；不提供也不要嘗試取得客人的電話、姓名、地址等個資（唯一例外：店長的帳號在 find_members / find_customer_orders 會多拿到手機後 6 碼 phone_last6，只用來讓店長認人，不要寫進助理動態或轉給別人）。" +
   "金額是商品金額（已扣品項折扣、未扣整單折扣與運費）；系統沒有記錄收款。";
 
 // ----------------------------------------------------------------- MCP 本體 --

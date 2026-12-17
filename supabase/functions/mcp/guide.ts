@@ -16,6 +16,8 @@ export const GUIDE_RULES = `
    每一件新的事產生一個新的 request_id（UUID），預覽和 confirm 用同一個；
    網路斷掉、沒拿到回應要重試時，也用同一個 request_id —— 系統會認出是同一件事，不會重複發。
 3. 不提供、也不要想辦法取得客人的電話、姓名、地址。客人只認「會員編號」和「LINE 名字」。
+   唯一例外：店長的帳號在 find_members / find_customer_orders 會多拿到手機後 6 碼（phone_last6），
+   可以講給店長本人認人，但不要寫進助理動態（post_team_message）、LINE 訊息或轉給別家店。
 4. 不要從訂單上的暱稱猜是哪位客人：同一個暱稱可能是好幾位不同會員（店員代下單常沿用）。
    找人一律用 find_members，見 topic「find_customer」。
 5. 帳號能看好幾家店時，先確認是哪一家（list_my_stores），之後的呼叫都帶 store_id。
@@ -50,6 +52,7 @@ const TOPICS: Record<string, { title: string; body: string }> = {
 1. find_members(keyword, store_id)。手機只要末 4 碼以上的數字就能找（結果不會顯示電話）。
 2. 只有 1 筆：跟店長確認「是 LINE 名字 ○○ 這位嗎？」。
    多筆：把每筆的 LINE 名字、主門市、最近下單時間列給店長選，不要自己挑。
+   有 phone_last6（只有店長的帳號會有）就一起列，店長最好認；沒有就是沒手機或這個帳號不是店長，不要另外想辦法要。
 3. 之後都用這位的 member_no，不要再用暱稱。
 4. 要看他的單：find_customer_orders(keyword = member_no)。
 5. follows_store_line = false：這位沒加這家店的 LINE 官方帳號好友，LINE 發不到，
