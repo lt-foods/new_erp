@@ -420,6 +420,10 @@ verify_jwt = false
 [functions.mcp]
 verify_jwt = false
 
+# 團購當日毛利速報連接器（只讀）：憑證是自家 jxc_hq 金鑰，由 DB 的 mcp_hq_* 函式自己驗
+[functions.mcp-hq]
+verify_jwt = false
+
 # liff-session 不需要 Supabase 預設 JWT 驗（我們自己驗 LINE id_token）
 [functions.liff-session]
 verify_jwt = false
