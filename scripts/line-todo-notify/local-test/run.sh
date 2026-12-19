@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# 本機臨時 PostgreSQL 實跑 20261219000100_line_todo_notify.sql（不碰任何遠端、不碰本機原本在跑的服務）
+#   bash scripts/line-todo-notify/local-test/run.sh <暫存資料夾> [埠號]
+# 需要：PostgreSQL 18 的 initdb / pg_ctl / psql（預設 C:/Program Files/PostgreSQL/18/bin）、node。
+# 步驟：initdb → 獨立埠啟動 → 替身結構 → 既有函式（從 migration 逐字抽）→ 新 migration 貼兩次
+#       → test.sql → 再貼一次 migration、確認資料沒變 → 停掉並刪除。
+set -euo pipefail
+
+WORK="${1:?請給暫存資料夾}"
+PORT="${2:-54777}"
+PGBIN="${PGBIN:-/c/Program Files/PostgreSQL/18/bin}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
+MIG="${MIG_OVERRIDE:-$ROOT/supabase/migrations/20261219000100_line_todo_notify.sql}"
+DATA="$WORK/pgdata"
+
+cleanup() {
+  "$PGBIN/pg_ctl" -D "$DATA" stop -m fast >/dev/null 2>&1 || true
+  rm -rf "$DATA"
+}
+trap cleanup EXIT
+
+rm -rf "$DATA"
+mkdir -p "$WORK"
+"$PGBIN/initdb" -D "$DATA" -U postgres -A trust -E UTF8 --locale=C >/dev/null
+"$PGBIN/pg_ctl" -D "$DATA" -o "-p $PORT -c listen_addresses=localhost" -l "$WORK/pg.log" -w start >/dev/null
+
+PSQL=("$PGBIN/psql" -h localhost -p "$PORT" -U postgres -X -q -v ON_ERROR_STOP=1)
+"${PSQL[@]}" -d postgres -c "CREATE DATABASE t" >/dev/null
+
+node "$HERE/extract-existing.mjs" "$WORK/existing.sql"
+
+export PGCLIENTENCODING=UTF8
+export PGOPTIONS="-c client_min_messages=warning"
+"${PSQL[@]}" -d t -f "$HERE/stub_schema.sql"
+"${PSQL[@]}" -d t -f "$WORK/existing.sql"
+echo "== 貼 migration（第 1 次）"
+"${PSQL[@]}" -d t -f "$MIG" >/dev/null
+echo "== 貼 migration（第 2 次，空庫重貼）"
+"${PSQL[@]}" -d t -f "$MIG" >/dev/null
+
+"${PSQL[@]}" -d t -f "$HERE/test.sql"
+
+echo "== 有資料後再貼一次 migration：資料不變、排程仍只有一筆"
+"${PSQL[@]}" -d t -f "$MIG" >/dev/null
+"${PSQL[@]}" -d t -f "$HERE/recheck.sql"
+
+echo "== 上線用 SQL：setup（店名換成假店名）→ check → rollback → 再套一次 migration"
+sed 's/<門市名稱>/門市甲/g' "$ROOT/scripts/line-todo-notify/setup.sql" > "$WORK/setup.sql"
+sed 's/<門市名稱>/門市甲/g' "$ROOT/scripts/line-todo-notify/new-code.sql" > "$WORK/new-code.sql"
+sed 's/<門市名稱>/查無此店/g' "$ROOT/scripts/line-todo-notify/setup.sql" > "$WORK/setup-bad.sql"
+if "${PSQL[@]}" -d t -f "$WORK/setup-bad.sql" >/dev/null 2>&1; then echo "店名對不到卻沒擋"; exit 1; fi
+"${PSQL[@]}" -d t -f "$WORK/setup.sql"
+"${PSQL[@]}" -d t -f "$WORK/new-code.sql"
+"${PSQL[@]}" -d t -f "$ROOT/scripts/line-todo-notify/check.sql" >/dev/null
+"${PSQL[@]}" -d t -f "$ROOT/scripts/line-todo-notify/rollback.sql" >/dev/null
+LEFT=$("${PSQL[@]}" -d t -At -c "SELECT (SELECT count(*) FROM pg_class WHERE relname LIKE 'line\\_todo\\_notify%') || ',' || (SELECT count(*) FROM pg_proc WHERE proname LIKE '%line\\_todo\\_notify%') || ',' || (SELECT count(*) FROM cron.job WHERE jobname = 'line-todo-notify-tick')" | tr -d '\r')
+[ "$LEFT" = "0,0,0" ] || { echo "rollback 沒清乾淨：表,函式,排程 = $LEFT"; exit 1; }
+"${PSQL[@]}" -d t -f "$MIG" >/dev/null
+echo "== 上線用 SQL 通過（rollback 清乾淨、可再套回）"
