@@ -58,3 +58,18 @@ LEFT=$("${PSQL[@]}" -d t -At -c "SELECT (SELECT count(*) FROM pg_class WHERE rel
 [ "$LEFT" = "0,0,0" ] || { echo "rollback 沒清乾淨：表,函式,排程 = $LEFT"; exit 1; }
 "${PSQL[@]}" -d t -f "$MIG" >/dev/null
 echo "== 上線用 SQL 通過（rollback 清乾淨、可再套回）"
+
+echo "== 前置檢查：少一個欄位（cleared_at）或型別不對 → migration 整檔停住、一張新表都不建"
+for BREAK in "ALTER TABLE line_note_comments DROP COLUMN cleared_at" \
+             "ALTER TABLE group_buy_campaigns ALTER COLUMN customer_end_at TYPE DATE" \
+             "DROP FUNCTION public._line_note_find_member(uuid,text,text,bigint,text)"; do
+  "${PSQL[@]}" -d postgres -c "DROP DATABASE IF EXISTS g" -c "CREATE DATABASE g" >/dev/null
+  "${PSQL[@]}" -d g -f "$HERE/stub_schema.sql"
+  "${PSQL[@]}" -d g -f "$WORK/existing.sql"
+  "${PSQL[@]}" -d g -c "$BREAK" >/dev/null
+  if "${PSQL[@]}" -d g -f "$MIG" >"$WORK/guard.log" 2>&1; then echo "缺東西卻套成功：$BREAK"; exit 1; fi
+  grep -q "前置檢查失敗" "$WORK/guard.log" || { echo "不是前置檢查擋下的：$BREAK"; cat "$WORK/guard.log"; exit 1; }
+  N=$("${PSQL[@]}" -d g -At -c "SELECT count(*) FROM pg_class WHERE relname LIKE 'line\_todo\_notify%'" | tr -d '\r')
+  [ "$N" = "0" ] || { echo "擋下後卻建了 $N 個物件：$BREAK"; exit 1; }
+done
+echo "== 前置檢查通過（3 種缺漏都在建表前擋下）"

@@ -11,6 +11,18 @@ CREATE FUNCTION pg_temp.batch_items(p_batch BIGINT) RETURNS TEXT LANGUAGE sql AS
   SELECT string_agg(c.line_comment_id || '/' || i.slot_kind || '/' || i.kind, ',' ORDER BY c.line_comment_id, i.slot_kind)
     FROM line_todo_notify_items i JOIN line_note_comments c ON c.id = i.comment_id WHERE i.batch_id = p_batch $$;
 CREATE FUNCTION pg_temp.last_batch() RETURNS BIGINT LANGUAGE sql AS $$ SELECT max(id) FROM line_todo_notify_batches $$;
+-- _line_todo_notify_tick 內部用真時間 NOW() 排批次；測試時先把設定停用，只驗「叫不叫函式」那段
+CREATE FUNCTION pg_temp.tick() RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE v_on BIGINT[];
+BEGIN
+  SELECT array_agg(id) INTO v_on FROM line_todo_notify_settings WHERE enabled;
+  UPDATE line_todo_notify_settings SET enabled = FALSE;
+  PERFORM public._line_todo_notify_tick();
+  UPDATE line_todo_notify_settings SET enabled = TRUE WHERE id = ANY (COALESCE(v_on, '{}'));
+END $$;
+CREATE FUNCTION pg_temp.item_id(p_batch BIGINT, p TEXT) RETURNS BIGINT LANGUAGE sql AS $$
+  SELECT i.id FROM line_todo_notify_items i JOIN line_note_comments c ON c.id = i.comment_id
+   WHERE i.batch_id = p_batch AND c.line_comment_id = p $$;
 CREATE FUNCTION pg_temp.cid(p TEXT) RETURNS BIGINT LANGUAGE sql AS $$ SELECT id FROM line_note_comments WHERE line_comment_id = p $$;
 
 \echo '== 0. 「可能是要下單」判斷'
@@ -20,6 +32,8 @@ BEGIN
   FOR r IN SELECT * FROM (VALUES
     ('我要那個雞腿兩包', TRUE), ('幫我留2', TRUE), ('兩份', TRUE), ('我要訂一盒', TRUE),
     ('好吃嗎', FALSE), ('請問什麼時候到貨', FALSE), ('謝謝', FALSE), ('不要了', FALSE),
+    ('雞腿兩包，不要辣', TRUE), ('我要2包 不用袋子', TRUE), ('幫我留兩份，不需要收據', TRUE),
+    ('取消', FALSE), ('我不要了', FALSE), ('不要了，謝謝', FALSE), ('不要辣', FALSE), ('不用了！', FALSE),
     ('', FALSE)) v(t, want)
   LOOP
     ASSERT public._line_todo_notify_looks_like_order(r.t) = r.want, format('判斷錯：%s 應為 %s', r.t, r.want);
@@ -37,7 +51,7 @@ INSERT INTO members (id, tenant_id, member_no, name, home_store_id) VALUES
   (3, '00000000-0000-0000-0000-000000000001', 'M000003', '客人丙123456', 1);
 INSERT INTO group_buy_campaigns (id, tenant_id, campaign_no, name, status, end_at, customer_end_at) VALUES
   (1, '00000000-0000-0000-0000-000000000001', 'G1', '測試團一（今晚收）', 'open',   pg_temp.tpe('2026-12-19 22:00'), pg_temp.tpe('2026-12-19 20:00')),
-  (2, '00000000-0000-0000-0000-000000000001', 'G2', '測試團二（早上收）', 'open',   pg_temp.tpe('2026-12-19 10:00'), NULL),
+  (2, '00000000-0000-0000-0000-000000000001', 'G2', '測試團二（早上收）', 'open',   pg_temp.tpe('2026-12-19 12:00'), pg_temp.tpe('2026-12-19 10:00')),
   (3, '00000000-0000-0000-0000-000000000001', 'G3', '測試團三（已收單）', 'closed', pg_temp.tpe('2026-12-19 12:00'), NULL),
   (4, '00000000-0000-0000-0000-000000000001', 'G4', '測試團四（明天收）', 'open',   pg_temp.tpe('2026-12-20 20:00'), NULL),
   (5, '00000000-0000-0000-0000-000000000002', 'G5', '別租戶的團',         'open',   pg_temp.tpe('2026-12-19 20:00'), NULL);
@@ -108,7 +122,7 @@ DO $$ BEGIN
   ASSERT (SELECT count(*) FROM line_todo_notify_batches) = 0, '沒綁定不該有批次';
 END $$;
 DELETE FROM net.calls;
-DO $$ BEGIN PERFORM public._line_todo_notify_tick(); END $$;
+DO $$ BEGIN PERFORM pg_temp.tick(); END $$;
 DO $$ BEGIN ASSERT (SELECT count(*) FROM net.calls) = 0, '沒東西要送不該叫雲端函式'; END $$;
 
 \echo '== 3. 綁定代碼'
@@ -162,12 +176,12 @@ END $$;
 
 \echo '== 5. 排程叫函式：vault 沒設 → 不叫；設了 → 叫 line-todo-notify、帶密鑰'
 DELETE FROM net.calls;
-DO $$ BEGIN PERFORM public._line_todo_notify_tick(); END $$;
+DO $$ BEGIN PERFORM pg_temp.tick(); END $$;
 DO $$ BEGIN ASSERT (SELECT count(*) FROM net.calls) = 0, 'vault 沒設不該叫'; END $$;
 INSERT INTO vault.decrypted_secrets VALUES
   ('line_note_worker_url', 'https://example-ref.functions.supabase.co/line-note-worker'),
   ('line_note_cron_secret', 'local-test-secret');
-DO $$ BEGIN PERFORM public._line_todo_notify_tick(); END $$;
+DO $$ BEGIN PERFORM pg_temp.tick(); END $$;
 DO $$ BEGIN
   ASSERT (SELECT count(*) FROM net.calls) = 1, '有待送應叫 1 次';
   ASSERT (SELECT url FROM net.calls) = 'https://example-ref.functions.supabase.co/line-todo-notify', '網址不對';
@@ -194,7 +208,7 @@ BEGIN
   ASSERT (SELECT status FROM line_todo_notify_deliveries ORDER BY id DESC LIMIT 1) = 'sent', '應為 sent';
 END $$;
 DELETE FROM net.calls;
-DO $$ BEGIN PERFORM public._line_todo_notify_tick(); END $$;
+DO $$ BEGIN PERFORM pg_temp.tick(); END $$;
 DO $$ BEGIN ASSERT (SELECT count(*) FROM net.calls) = 0, '都送完了不該叫'; END $$;
 
 \echo '== 7. 08:30 新留言：不是時段，不發'
@@ -205,7 +219,7 @@ DO $$ BEGIN
   ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-19 08:30')) = 0, '08:30 不是時段';
 END $$;
 
-\echo '== 8. 09:30：團二收單前 30 分鐘，只發沒通知過的（k21）；失敗重試 3 次後放棄'
+\echo '== 8. 09:30：團二客人收單前 30 分鐘，只發沒通知過的（k21）；失敗重試 3 次後放棄'
 DO $$
 DECLARE r RECORD; v_key UUID; v_id BIGINT;
 BEGIN
@@ -215,43 +229,56 @@ BEGIN
 
   SELECT * INTO r FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 09:30'));
   v_key := r.retry_key; v_id := r.delivery_id;
+  ASSERT (r.items -> 0 ->> 'customer_close_passed')::BOOLEAN = FALSE, '09:30 客人還沒收單';
   PERFORM public.line_todo_notify_mark(v_id, FALSE, 'LINE 500: boom', FALSE);
   ASSERT (SELECT status FROM line_todo_notify_deliveries WHERE id = v_id) = 'failed', '第 1 次失敗應為 failed';
   ASSERT (SELECT last_error FROM line_todo_notify_deliveries WHERE id = v_id) = 'LINE 500: boom', '要留錯誤';
-  ASSERT (SELECT count(*) FROM public.line_todo_notify_claim(NOW())) = 0, '還沒到重試時間不可領';
+  ASSERT (SELECT count(*) FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 09:35'))) = 0, '還沒到重試時間不可領';
 
-  SELECT * INTO r FROM public.line_todo_notify_claim(NOW() + INTERVAL '11 minutes');
+  SELECT * INTO r FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 09:41'));
   ASSERT r.delivery_id = v_id AND r.retry_key = v_key, '重試要沿用同一把 retry key';
   PERFORM public.line_todo_notify_mark(v_id, FALSE, 'LINE 500: boom', FALSE);
-  SELECT * INTO r FROM public.line_todo_notify_claim(NOW() + INTERVAL '31 minutes');
+  ASSERT (SELECT count(*) FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 09:55'))) = 0, '第 2 次後隔 20 分';
+  SELECT * INTO r FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 10:01'));
   ASSERT r.delivery_id = v_id, '第 3 次要領得到';
+  -- 客人 10:00 收、店家 12:00 收：10:01 還會發，但標「客人收單已過」
+  ASSERT (r.items -> 0 ->> 'customer_close_passed')::BOOLEAN = TRUE, '10:01 要標客人收單已過';
   PERFORM public.line_todo_notify_mark(v_id, FALSE, 'LINE 500: boom', FALSE);
   ASSERT (SELECT status || '/' || attempts FROM line_todo_notify_deliveries WHERE id = v_id) = 'gave_up/3', '3 次後要放棄';
-  ASSERT (SELECT count(*) FROM public.line_todo_notify_claim(NOW() + INTERVAL '1 day')) = 0, '放棄後不可再打';
+  ASSERT (SELECT count(*) FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 11:00'))) = 0, '放棄後不可再打';
+  ASSERT NOT public._line_todo_notify_was_notified(1, pg_temp.cid('k21')), '放棄送的不算已通知';
 END $$;
 DELETE FROM net.calls;
-DO $$ BEGIN PERFORM public._line_todo_notify_tick(); END $$;
+DO $$ BEGIN PERFORM pg_temp.tick(); END $$;
 DO $$ BEGIN ASSERT (SELECT count(*) FROM net.calls) = 0, '放棄的不該再叫函式'; END $$;
 
-\echo '== 9. 17:00：只發沒通知過的（k16 新的、k21 上次沒送到、k04 pending 已超過 30 分）'
+\echo '== 9. 17:00：只發沒通知過的（k16 新的、k04 pending 已超過 30 分）；k21 的團店家 12:00 已收單 → 不列'
 DO $$ BEGIN
   ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-19 17:00')) = 1, '17:00 應有 1 批';
-  ASSERT pg_temp.batch_items(pg_temp.last_batch()) = 'k04/daily/A,k16/daily/A,k21/daily/A',
+  ASSERT pg_temp.batch_items(pg_temp.last_batch()) = 'k04/daily/A,k16/daily/A',
          '17:00 內容不對：' || COALESCE(pg_temp.batch_items(pg_temp.last_batch()), '(空)');
 END $$;
--- 卡在 sending（函式中途掛掉）超過 10 分鐘 → 重領、同一把 key
+-- 卡在 sending（函式中途掛掉）超過 10 分鐘 → 重領、同一把 key；
+-- 送成功但只列出 k04（訊息放不下）→ k16 不算已通知
 DO $$
-DECLARE r RECORD; r2 RECORD;
+DECLARE r RECORD; r2 RECORD; v_b BIGINT := pg_temp.last_batch();
 BEGIN
   SELECT * INTO r FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 17:00'));
   ASSERT (SELECT count(*) FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 17:05'))) = 0, '送出中 5 分鐘內不可重領';
   SELECT * INTO r2 FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 17:11'));
   ASSERT r2.delivery_id = r.delivery_id AND r2.retry_key = r.retry_key, '卡住的要重領、沿用 key';
-  PERFORM public.line_todo_notify_mark(r2.delivery_id, TRUE);
+  ASSERT (SELECT array_agg((x ->> 'item_id')::BIGINT ORDER BY 1) FROM jsonb_array_elements(r2.items) x)
+       = ARRAY[pg_temp.item_id(v_b, 'k04'), pg_temp.item_id(v_b, 'k16')], '明細要帶 item_id';
+  PERFORM public.line_todo_notify_mark(r2.delivery_id, TRUE, NULL, FALSE, ARRAY[pg_temp.item_id(v_b, 'k04')]);
+  ASSERT public._line_todo_notify_was_notified(1, pg_temp.cid('k04')), '列出的算已通知';
+  ASSERT NOT public._line_todo_notify_was_notified(1, pg_temp.cid('k16')), '沒列出的不算已通知';
+  ASSERT (SELECT drop_reason FROM line_todo_notify_items WHERE id = pg_temp.item_id(v_b, 'k16')) LIKE '訊息放不下%', '要記原因';
 END $$;
 
-\echo '== 10. 18:00：團一收單前 2 小時，還沒解決的全部再列（含通知過的）；已加單的不列'
+\echo '== 10. 18:00：團一收單前 2 小時，還沒解決的全部再列（含通知過的）；已加單的不列；expired 品項不算加過單'
 UPDATE line_note_comments SET status = 'ordered' WHERE line_comment_id = 'k01';
+-- 客人乙（k11）留言後有一筆 expired 品項 → 不算已加單
+INSERT INTO customer_order_items (order_id, status, created_at) VALUES (2, 'expired', pg_temp.tpe('2026-12-19 17:30'));
 DO $$ BEGIN
   ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-19 18:00')) = 1, '18:00 應有 1 批';
   ASSERT pg_temp.batch_items(pg_temp.last_batch()) =
@@ -259,30 +286,113 @@ DO $$ BEGIN
     '18:00 內容不對：' || COALESCE(pg_temp.batch_items(pg_temp.last_batch()), '(空)');
   ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-19 18:30')) = 0, '收單前 2 小時只發一次';
 END $$;
--- LINE 回 400 → 直接放棄（不重試）
+-- 排好之後、送出前：k02 被解決、k11 被加了單 → 領取時重查，這兩則不送
+UPDATE line_note_comments SET status = 'resolved' WHERE line_comment_id = 'k02';
+INSERT INTO customer_order_items (order_id, status, created_at) VALUES (2, 'pending', pg_temp.tpe('2026-12-19 18:01'));
 DO $$
-DECLARE r RECORD;
+DECLARE r RECORD; v_b BIGINT := pg_temp.last_batch(); v_list TEXT;
 BEGIN
-  SELECT * INTO r FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 18:00'));
+  SELECT * INTO r FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 18:02'));
+  SELECT string_agg(c.line_comment_id, ',' ORDER BY c.line_comment_id) INTO v_list
+    FROM jsonb_array_elements(r.items) x
+    JOIN line_todo_notify_items i ON i.id = (x ->> 'item_id')::BIGINT
+    JOIN line_note_comments c ON c.id = i.comment_id;
+  ASSERT v_list = 'k03,k04,k05,k06,k13,k16', '送出前重查後內容不對：' || COALESCE(v_list, '(空)');
+  ASSERT (SELECT count(*) FROM line_todo_notify_items WHERE batch_id = v_b AND drop_reason LIKE '送出前重查%') = 2, '要標 2 則不送';
+  -- LINE 回 400 → 直接放棄（不重試）
   PERFORM public.line_todo_notify_mark(r.delivery_id, FALSE, 'LINE 400: bad', TRUE);
   ASSERT (SELECT status FROM line_todo_notify_deliveries WHERE id = r.delivery_id) = 'gave_up', '400 要直接放棄';
 END $$;
 
-\echo '== 11. 19:30：團一收單前 30 分鐘，只發沒通知過的'
+\echo '== 11. 19:30：團一收單前 30 分鐘，只發沒通知過的（k17 新的、k16 上次沒列到）；排太久過期就不送'
 INSERT INTO line_note_comments (tenant_id, post_id, line_comment_id, commenter_name, text, status, commented_at, created_at)
 VALUES ('00000000-0000-0000-0000-000000000001', 1, 'k17', '客人酉', '19:00 新留言', 'error', pg_temp.tpe('2026-12-19 19:00'), pg_temp.tpe('2026-12-19 19:00'));
-DO $$ BEGIN
+DO $$
+DECLARE v_b BIGINT;
+BEGIN
   ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-19 19:30')) = 1, '19:30 應有 1 批';
-  ASSERT pg_temp.batch_items(pg_temp.last_batch()) = 'k17/pre30m/A',
-         '19:30 內容不對：' || COALESCE(pg_temp.batch_items(pg_temp.last_batch()), '(空)');
+  v_b := pg_temp.last_batch();
+  ASSERT pg_temp.batch_items(v_b) = 'k16/pre30m/A,k17/pre30m/A',
+         '19:30 內容不對：' || COALESCE(pg_temp.batch_items(v_b), '(空)');
+  -- 函式壞掉沒領，到 22:31（排入後超過 3 小時）才領 → 不送
+  ASSERT (SELECT count(*) FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-19 22:31'))) = 0, '過期不可送';
+  ASSERT (SELECT status FROM line_todo_notify_deliveries WHERE batch_id = v_b) = 'gave_up', '過期要放棄';
+  ASSERT (SELECT last_error FROM line_todo_notify_deliveries WHERE batch_id = v_b) LIKE '%超過送出期限%', '要記過期';
 END $$;
 
-\echo '== 12. 錯過補跑空間（09:05 才跑）→ 不發；沒有留言的時段 → 不發'
+\echo '== 12. 設定停用：已排隊的不送；送出前全部已解決：不送（skipped）'
+INSERT INTO line_note_comments (tenant_id, post_id, line_comment_id, commenter_name, text, status, commented_at, created_at)
+VALUES ('00000000-0000-0000-0000-000000000001', 6, 'k61', '客人戌', '明天團 A+1', 'unmatched', pg_temp.tpe('2026-12-20 07:00'), pg_temp.tpe('2026-12-20 07:00')),
+       ('00000000-0000-0000-0000-000000000001', 6, 'k62', '客人亥', '明天團 B+1', 'unmatched', pg_temp.tpe('2026-12-20 07:00'), pg_temp.tpe('2026-12-20 07:00'));
+DO $$
+DECLARE v_b BIGINT;
+BEGIN
+  ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-20 08:00')) = 1, '12/20 08:00 應有 1 批';
+  v_b := pg_temp.last_batch();
+  ASSERT pg_temp.batch_items(v_b) = 'k61/daily/A,k62/daily/A', '12/20 08:00 內容不對：' || COALESCE(pg_temp.batch_items(v_b), '(空)');
+  UPDATE line_todo_notify_settings SET enabled = FALSE WHERE id = 1;
+  ASSERT (SELECT count(*) FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-20 08:00'))) = 0, '停用後不可送';
+  ASSERT (SELECT status || '/' || last_error FROM line_todo_notify_deliveries WHERE batch_id = v_b) LIKE 'gave_up/%設定已停用%', '停用要作廢';
+  ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-20 18:00')) = 0, '停用時不排';
+  UPDATE line_todo_notify_settings SET enabled = TRUE WHERE id = 1;
+
+  -- 團四 12/20 20:00 收：18:01 收單前 2 小時排一批（含之前通知過的 k60），送出前全部解決 → skipped、不送
+  ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-20 18:01')) = 1, '12/20 18:01 應有 1 批';
+  v_b := pg_temp.last_batch();
+  ASSERT pg_temp.batch_items(v_b) = 'k60/pre2h/B,k61/pre2h/A,k62/pre2h/A', '12/20 18:01 內容不對：' || COALESCE(pg_temp.batch_items(v_b), '(空)');
+  UPDATE line_note_comments SET status = 'resolved' WHERE line_comment_id IN ('k60','k61','k62');
+  ASSERT (SELECT count(*) FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-20 18:02'))) = 0, '都解決了不可送';
+  ASSERT (SELECT status FROM line_todo_notify_deliveries WHERE batch_id = v_b) = 'skipped', '應為 skipped';
+END $$;
+
+\echo '== 12b. 錯過補跑空間 → 不發；沒有留言的時段 → 不發'
 DO $$ BEGIN
-  ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-20 09:05')) = 0, '超過一小時算錯過';
+  ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-21 09:05')) = 0, '超過一小時算錯過';
+  ASSERT NOT EXISTS (SELECT 1 FROM line_todo_notify_slots WHERE slot_key = 'daily:2026-12-21 08:00'), '錯過的時段不該記';
   UPDATE line_note_comments SET status = 'resolved';
-  ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-20 17:00')) = 0, '沒有留言不發';
-  ASSERT EXISTS (SELECT 1 FROM line_todo_notify_slots WHERE slot_key = 'daily:2026-12-20 17:00'), '空時段也要記';
+  ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-21 17:00')) = 0, '沒有留言不發';
+  ASSERT EXISTS (SELECT 1 FROM line_todo_notify_slots WHERE slot_key = 'daily:2026-12-21 17:00'), '空時段也要記';
+END $$;
+
+\echo '== 12c. 換收件人：新的人綁定 → 舊的人停用、舊的人還沒送的作廢、只剩一位有效'
+INSERT INTO group_buy_campaigns (id, tenant_id, campaign_no, name, status, end_at) VALUES
+  (6, '00000000-0000-0000-0000-000000000001', 'G6', '測試團六', 'open', pg_temp.tpe('2026-12-25 20:00'));
+INSERT INTO line_note_posts (id, tenant_id, community_id, campaign_id) VALUES (8, '00000000-0000-0000-0000-000000000001', 1, 6);
+INSERT INTO line_note_comments (tenant_id, post_id, line_comment_id, commenter_name, text, status, commented_at, created_at)
+VALUES ('00000000-0000-0000-0000-000000000001', 8, 'k80', '客人甲', '團六 A+1', 'unmatched', pg_temp.tpe('2026-12-22 07:00'), pg_temp.tpe('2026-12-22 07:00'));
+DO $$
+DECLARE
+  u1 CONSTANT TEXT := 'U' || repeat('a1', 16);
+  u2 CONSTANT TEXT := 'U' || repeat('b2', 16);
+  v_old BIGINT; v_new BIGINT; v_ok BOOLEAN := FALSE;
+BEGIN
+  ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-22 08:00')) = 1, '12/22 08:00 應有 1 批';
+  v_old := pg_temp.last_batch();
+  ASSERT (SELECT r.line_user_id FROM line_todo_notify_deliveries d JOIN line_todo_notify_recipients r ON r.id = d.recipient_id
+           WHERE d.batch_id = v_old) = u1, '原本給舊的人';
+  ASSERT public.line_todo_notify_bind(u2, public.line_todo_notify_new_bind_code(1)) = TRUE, '新的人要綁得到';
+  ASSERT (SELECT active FROM line_todo_notify_recipients WHERE line_user_id = u1) = FALSE, '舊的人要停用';
+  ASSERT (SELECT active FROM line_todo_notify_recipients WHERE line_user_id = u2) = TRUE, '新的人要有效';
+  ASSERT (SELECT count(*) FROM line_todo_notify_recipients WHERE setting_id = 1 AND active) = 1, '只准一位有效';
+  ASSERT (SELECT status || '/' || last_error FROM line_todo_notify_deliveries WHERE batch_id = v_old) LIKE 'gave_up/%換人%', '舊的人未送的要作廢';
+  ASSERT (SELECT count(*) FROM public.line_todo_notify_claim(pg_temp.tpe('2026-12-22 08:01'))) = 0, '作廢的不可送';
+  -- 作廢的不算已通知 → 下一個時段給新的人
+  ASSERT public.line_todo_notify_prepare(pg_temp.tpe('2026-12-22 17:00')) = 1, '12/22 17:00 應有 1 批';
+  v_new := pg_temp.last_batch();
+  ASSERT pg_temp.batch_items(v_new) = 'k80/daily/A', '12/22 17:00 內容不對';
+  ASSERT (SELECT r.line_user_id FROM line_todo_notify_deliveries d JOIN line_todo_notify_recipients r ON r.id = d.recipient_id
+           WHERE d.batch_id = v_new) = u2, '要給新的人';
+  ASSERT (SELECT count(*) FROM line_todo_notify_deliveries WHERE batch_id = v_new) = 1, '只給一個人';
+  -- 舊的人拿新代碼綁回來 → 換回舊的人，新的人停用
+  ASSERT public.line_todo_notify_bind(u1, public.line_todo_notify_new_bind_code(1)) = TRUE, '換回也要綁得到';
+  ASSERT (SELECT string_agg(line_user_id, ',') FROM line_todo_notify_recipients WHERE setting_id = 1 AND active) = u1, '只剩舊的人';
+  -- 直接塞第二位有效收件人會被唯一索引擋
+  BEGIN
+    INSERT INTO line_todo_notify_recipients (setting_id, line_user_id) VALUES (1, 'U' || repeat('d4', 16));
+  EXCEPTION WHEN unique_violation THEN v_ok := TRUE;
+  END;
+  ASSERT v_ok, '同一設定不可有兩位有效收件人';
+  UPDATE line_note_comments SET status = 'resolved';
 END $$;
 
 \echo '== 13. 外流檢查：別店、沒綁店、別租戶、已收單、結單宣告、已加單、限量部分、已解決，從來沒被列過'

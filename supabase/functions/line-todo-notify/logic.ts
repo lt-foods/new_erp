@@ -17,6 +17,8 @@ export const LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply";
 
 // LINE 文字訊息上限 5000 字；留點餘裕
 export const MAX_MESSAGE_CHARS = 4500;
+// 一次 push 最多 5 個訊息物件；LINE 照「收件人數」計則數，不照物件數，所以拆成 5 段不多花則數
+export const MAX_MESSAGES_PER_PUSH = 5;
 const MAX_COMMENT_CHARS = 80;
 
 export const BIND_OK_TEXT = "綁定完成。之後 LINE 記事本有留言還沒加單時，會傳到這裡提醒你。";
@@ -36,9 +38,11 @@ export interface Deps {
 }
 
 export interface NotifyItem {
+  item_id: number;
   campaign_id: number;
   campaign_name: string | null;
   close_at: string | null;
+  customer_close_passed?: boolean;
   commenter_name: string | null;
   text: string | null;
   kind: "A" | "B";
@@ -111,11 +115,17 @@ export function orderEntryUrl(base: string, campaignId: number): string {
 
 // ── 組訊息 ──────────────────────────────────────────────────────────────────
 
+export interface BuiltMessages {
+  texts: string[];      // 一次 push 的文字訊息（最多 5 段）
+  shownIds: number[];   // 真的列進去的明細 id；沒列到的不能算「已通知」
+}
+
 /**
- * 一則訊息列多筆：依團分段（團名、收單時間、每位客人＋原話、加單連結）。
- * 超過長度就停，最後寫「還有 N 則」。沒有東西回 null（不發）。
+ * 依團分段（團名、收單時間、每位客人＋原話、加單連結），每段最多 MAX_MESSAGE_CHARS 字，
+ * 最多 MAX_MESSAGES_PER_PUSH 段。還放不下的寫「還有 N 則」，而且不算進 shownIds。
+ * 沒有東西回 null（不發）。
  */
-export function buildMessage(items: NotifyItem[], baseUrl: string): string | null {
+export function buildMessages(items: NotifyItem[], baseUrl: string): BuiltMessages | null {
   if (!items || items.length === 0) return null;
 
   // 照 SQL 給的順序分團（SQL 已依收單時間排好）
@@ -131,38 +141,63 @@ export function buildMessage(items: NotifyItem[], baseUrl: string): string | nul
     g.items.push(it);
   }
 
-  const header = `【記事本漏單提醒】有 ${items.length} 則留言還沒看到訂單，請確認後加單：`;
-  const tailReserve = 80; // 留給「還有 N 則」那一行
-  let out = header;
-  let listed = 0;
+  const tailReserve = 80; // 留給最後一段「還有 N 則」那一行
+  const texts: string[] = [];
+  const shownIds: number[] = [];
+  let cur = `【記事本漏單提醒】有 ${items.length} 則留言還沒看到訂單，請確認後加單：`;
+  let full = false;
+
+  // 目前這段放得下嗎（最後一段要多留「還有 N 則」的位置）
+  const fits = (extra: number) =>
+    cur.length + extra + (texts.length === MAX_MESSAGES_PER_PUSH - 1 ? tailReserve : 0) <= MAX_MESSAGE_CHARS;
+  // 開下一段；已經 5 段就停
+  const nextMessage = (): boolean => {
+    if (texts.length + 1 >= MAX_MESSAGES_PER_PUSH) return false;
+    texts.push(cur);
+    cur = "【記事本漏單提醒】（續）";
+    return true;
+  };
 
   for (const g of groups) {
+    if (full) break;
     const first = g.items[0];
-    const tag = g.items.some((x) => x.slot_kind === "pre30m")
-      ? "（快收單了）"
-      : g.items.some((x) => x.slot_kind === "pre2h")
-      ? "（收單前 2 小時，再提醒一次）"
-      : "";
-    const head = `\n\n■ ${oneLine(first.campaign_name, 40)}\n收單：${formatTaipei(first.close_at)}${tag}`;
+    const tag = (g.items.some((x) => x.customer_close_passed) ? "（客人收單已過）" : "")
+      + (g.items.some((x) => x.slot_kind === "pre30m")
+        ? "（快收單了）"
+        : g.items.some((x) => x.slot_kind === "pre2h")
+        ? "（收單前 2 小時，再提醒一次）"
+        : "");
     const link = `\n加單：${orderEntryUrl(baseUrl, g.id)}`;
+    const head = (cont: boolean) =>
+      `\n\n■ ${oneLine(first.campaign_name, 40)}${cont ? "（續）" : ""}\n收單：${formatTaipei(first.close_at)}${tag}`;
 
-    // 這團連一筆都放不下 → 整團不列
-    const firstLine = commentLine(g.items[0]);
-    if (out.length + head.length + firstLine.length + link.length + tailReserve > MAX_MESSAGE_CHARS) break;
-
-    let block = head;
+    let inCur = false;     // 這團在目前這段已經有標題
+    let anyShown = false;  // 這團前面已經列過（換段時標「續」）
     for (const it of g.items) {
       const line = commentLine(it);
-      if (out.length + block.length + line.length + link.length + tailReserve > MAX_MESSAGE_CHARS) break;
-      block += line;
-      listed++;
+      const h = inCur ? "" : head(anyShown);
+      if (fits(h.length + line.length + link.length)) {
+        cur += h + line;
+      } else {
+        // 這段放不下：收掉（這團有放東西就補上連結），開下一段
+        if (inCur) cur += link;
+        inCur = false;
+        if (!nextMessage()) { full = true; break; }
+        const h2 = head(anyShown);
+        if (!fits(h2.length + line.length + link.length)) { full = true; break; }
+        cur += h2 + line;
+      }
+      inCur = true;
+      anyShown = true;
+      shownIds.push(it.item_id);
     }
-    out += block + link;
+    if (inCur) cur += link;
   }
 
-  const rest = items.length - listed;
-  if (rest > 0) out += `\n\n…還有 ${rest} 則沒列出，請到後台「LINE 記事本 → 留言加單」查看。`;
-  return out;
+  const rest = items.length - shownIds.length;
+  if (rest > 0) cur += `\n\n…還有 ${rest} 則沒列出，下一次提醒會再列，也可到後台「LINE 記事本 → 留言加單」查看。`;
+  texts.push(cur);
+  return { texts, shownIds };
 }
 
 function commentLine(it: NotifyItem): string {
@@ -186,10 +221,10 @@ export async function runTick(deps: Deps): Promise<{ sent: number; failed: numbe
   const rows = (await deps.rpc("line_todo_notify_claim", {})) as ClaimRow[];
   let sent = 0, failed = 0, skipped = 0;
   for (const row of rows ?? []) {
-    const text = buildMessage(row.items ?? [], row.admin_base_url);
-    if (text === null) {
+    const built = buildMessages(row.items ?? [], row.admin_base_url);
+    if (built === null) {
       // 排進去的留言都被刪掉了：沒有東西可送，當作完成
-      await deps.rpc("line_todo_notify_mark", { p_delivery_id: row.delivery_id, p_ok: true });
+      await deps.rpc("line_todo_notify_mark", { p_delivery_id: row.delivery_id, p_ok: true, p_shown_item_ids: [] });
       skipped++;
       continue;
     }
@@ -211,7 +246,10 @@ export async function runTick(deps: Deps): Promise<{ sent: number; failed: numbe
           "Authorization": `Bearer ${deps.accessToken}`,
           "X-Line-Retry-Key": row.retry_key,
         },
-        body: JSON.stringify({ to: row.line_user_id, messages: [{ type: "text", text }] }),
+        body: JSON.stringify({
+          to: row.line_user_id,
+          messages: built.texts.map((text) => ({ type: "text", text })),
+        }),
       });
       verdict = classifyPush(res.status, res.headers);
       if (verdict !== "ok") err = `LINE ${res.status}: ${(await res.text()).slice(0, 300)}`;
@@ -220,7 +258,9 @@ export async function runTick(deps: Deps): Promise<{ sent: number; failed: numbe
       err = `連線失敗：${String((e as Error)?.message ?? e).slice(0, 300)}`;
     }
     if (verdict === "ok") {
-      await deps.rpc("line_todo_notify_mark", { p_delivery_id: row.delivery_id, p_ok: true });
+      await deps.rpc("line_todo_notify_mark", {
+        p_delivery_id: row.delivery_id, p_ok: true, p_shown_item_ids: built.shownIds,
+      });
       sent++;
     } else {
       await deps.rpc("line_todo_notify_mark", {

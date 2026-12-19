@@ -4,8 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import {
-  BIND_OK_TEXT, buildMessage, classifyPush, formatTaipei, handleRequest, LINE_PUSH_URL, LINE_REPLY_URL,
-  looksLikeBindCode, MAX_MESSAGE_CHARS, type Deps, type NotifyItem, orderEntryUrl, verifySignature,
+  BIND_OK_TEXT, buildMessages, classifyPush, formatTaipei, handleRequest, LINE_PUSH_URL, LINE_REPLY_URL,
+  looksLikeBindCode, MAX_MESSAGE_CHARS, MAX_MESSAGES_PER_PUSH, type Deps, type NotifyItem, orderEntryUrl, verifySignature,
 } from "./logic.ts";
 
 const SECRET = "test-channel-secret";
@@ -39,9 +39,10 @@ function makeDeps(over: Partial<Deps> & { rpcImpl?: (fn: string, a: Record<strin
   return { deps, rpcCalls, fetchCalls };
 }
 
+let nextItemId = 1;
 function item(p: Partial<NotifyItem> = {}): NotifyItem {
   return {
-    campaign_id: 101, campaign_name: "測試團A", close_at: "2026-12-19T12:00:00Z",
+    item_id: nextItemId++, campaign_id: 101, campaign_name: "測試團A", close_at: "2026-12-19T12:00:00Z",
     commenter_name: "客人甲", text: "我要兩包", kind: "A", slot_kind: "daily", ...p,
   };
 }
@@ -167,8 +168,11 @@ test("排程：送成功 → push 帶 retry key、mark ok", async () => {
   assert.equal(h["Authorization"], "Bearer test-token");
   const body = JSON.parse(String(fetchCalls[0].init.body));
   assert.equal(body.to, USER);
+  assert.equal(body.messages.length, 1);
   assert.match(body.messages[0].text, /測試團A/);
-  assert.deepEqual(rpcCalls[1], { fn: "line_todo_notify_mark", args: { p_delivery_id: 7, p_ok: true } });
+  assert.deepEqual(rpcCalls[1], {
+    fn: "line_todo_notify_mark", args: { p_delivery_id: 7, p_ok: true, p_shown_item_ids: [ROW.items[0].item_id] },
+  });
 });
 
 test("排程：LINE 500 → 可重試；400 → 直接放棄；409 已收過 → 算成功；連線斷 → 可重試", async () => {
@@ -223,16 +227,21 @@ test("classifyPush", () => {
 
 // ── 訊息 ──
 test("訊息：沒東西 → null", () => {
-  assert.equal(buildMessage([], "https://example.test"), null);
+  assert.equal(buildMessages([], "https://example.test"), null);
 });
 
-test("訊息：分團、收單時間、客人、原話、B 類標示、加單連結", () => {
-  const msg = buildMessage([
+test("訊息：分團、收單時間、客人、原話、B 類標示、客人收單已過、加單連結", () => {
+  const its = [
     item({ commenter_name: "客人甲", text: "ABC+1" }),
     item({ commenter_name: "客人乙", text: "我要那個雞腿兩包", kind: "B" }),
     item({ campaign_id: 202, campaign_name: "測試團B", close_at: null, commenter_name: null, text: "換行\n測試", slot_kind: "pre2h" }),
-  ], "https://example.test/erp/")!;
-  assert.match(msg, /有 3 則留言/);
+    item({ campaign_id: 303, campaign_name: "測試團C", customer_close_passed: true, text: "C+1" }),
+  ];
+  const built = buildMessages(its, "https://example.test/erp/")!;
+  assert.equal(built.texts.length, 1);
+  const msg = built.texts[0];
+  assert.deepEqual(built.shownIds, its.map((x) => x.item_id));
+  assert.match(msg, /有 4 則留言/);
   assert.match(msg, /■ 測試團A\n收單：12\/19\(六\) 20:00\n/);
   assert.match(msg, /・客人甲：ABC\+1\n/);
   assert.match(msg, /・客人乙：我要那個雞腿兩包［可能是要下單］/);
@@ -240,23 +249,54 @@ test("訊息：分團、收單時間、客人、原話、B 類標示、加單連
   assert.match(msg, /■ 測試團B\n收單：未設定（收單前 2 小時，再提醒一次）/);
   assert.match(msg, /・（沒有名字）：換行 測試\n/);
   assert.match(msg, /id=202&openExternalBrowser=1/);
+  assert.match(msg, /■ 測試團C\n收單：12\/19\(六\) 20:00（客人收單已過）/);
+  assert.ok(!/■ 測試團A[^■]*客人收單已過/.test(msg), "沒過的團不能標");
   assert.ok(!msg.includes("還有"));
 });
 
-test("訊息：太長會截斷並寫「還有 N 則」，每個列出的團都有連結", () => {
+test("訊息：太長拆成最多 5 段，每段不超過上限；放不下的不算已列出、寫「還有 N 則」", () => {
   const many: NotifyItem[] = [];
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 400; i++) {
     many.push(item({ campaign_id: 1000 + Math.floor(i / 10), campaign_name: `團${Math.floor(i / 10)}`, commenter_name: `客人${i}`, text: "很長的留言".repeat(30) }));
   }
-  const msg = buildMessage(many, "https://example.test")!;
-  assert.ok(msg.length <= MAX_MESSAGE_CHARS, `長度 ${msg.length}`);
-  const m = msg.match(/還有 (\d+) 則沒列出/);
-  assert.ok(m);
-  const listed = (msg.match(/\n・/g) ?? []).length;
-  assert.equal(listed + Number(m![1]), 200);
-  const groups = (msg.match(/\n■ /g) ?? []).length;
-  const links = (msg.match(/\n加單：/g) ?? []).length;
-  assert.equal(groups, links);
+  const built = buildMessages(many, "https://example.test")!;
+  assert.equal(built.texts.length, MAX_MESSAGES_PER_PUSH);
+  for (const t of built.texts) assert.ok(t.length <= MAX_MESSAGE_CHARS, `長度 ${t.length}`);
+  const all = built.texts.join("\n");
+  const m = all.match(/還有 (\d+) 則沒列出/);
+  assert.ok(m, "要寫還有幾則");
+  assert.ok(built.texts[4].includes("還有"), "寫在最後一段");
+  const listedLines = (all.match(/\n・/g) ?? []).length;
+  assert.equal(listedLines, built.shownIds.length, "列出的行數＝shownIds");
+  assert.equal(built.shownIds.length + Number(m![1]), 400);
+  // shownIds 就是前面那些（照順序），一個不多一個不少
+  assert.deepEqual(built.shownIds, many.slice(0, built.shownIds.length).map((x) => x.item_id));
+  // 每段裡每個團都有連結
+  for (const t of built.texts) {
+    assert.equal((t.match(/\n■ /g) ?? []).length, (t.match(/\n加單：/g) ?? []).length);
+  }
+});
+
+test("訊息：中等長度會拆段但全部列出（不寫還有）", () => {
+  const its: NotifyItem[] = [];
+  for (let i = 0; i < 100; i++) its.push(item({ campaign_id: 500 + (i % 3), text: "我要兩包雞腿，不要辣，謝謝".repeat(3) }));
+  const built = buildMessages(its, "https://example.test")!;
+  assert.ok(built.texts.length > 1 && built.texts.length <= MAX_MESSAGES_PER_PUSH);
+  assert.equal(built.shownIds.length, 100);
+  assert.ok(!built.texts.join("").includes("還有"));
+  assert.match(built.texts[1], /^【記事本漏單提醒】（續）/);
+});
+
+test("排程：拆段時一次 push 帶多個訊息物件、mark 只回報列出的", async () => {
+  const its: NotifyItem[] = [];
+  for (let i = 0; i < 400; i++) its.push(item({ campaign_id: 900 + Math.floor(i / 50), text: "很長的留言".repeat(30) }));
+  const { deps, fetchCalls, rpcCalls } = makeDeps({ rpcImpl: (fn) => (fn === "line_todo_notify_claim" ? [{ ...ROW, items: its }] : null) });
+  await handleRequest(tickReq(), deps);
+  const body = JSON.parse(String(fetchCalls[0].init.body));
+  assert.equal(body.messages.length, MAX_MESSAGES_PER_PUSH);
+  const mark = rpcCalls.find((c) => c.fn === "line_todo_notify_mark")!;
+  const shown = mark.args.p_shown_item_ids as number[];
+  assert.ok(shown.length > 0 && shown.length < 400);
 });
 
 test("時間與網址格式", () => {
