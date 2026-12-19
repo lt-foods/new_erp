@@ -407,6 +407,27 @@ TOOLS.push({
   annotations: { readOnlyHint: true, openWorldHint: false },
 });
 
+// 沉默客人（20261219000010）：很久沒來的客人，給店長用自己店的 LINE@ 喚回
+TOOLS.push({
+  name: "list_lapsed_members",
+  title: "很久沒來的客人",
+  description:
+    "列出這家店很久沒買的客人（最後一次那張單在這家店取貨的），一次一家店、最多 30 位，依以前花得多排前面。" +
+    "days：30 = 30～59 天沒買、60 = 60～89 天、90 = 90 天以上（從最後一次購買那團的結單日算，之後在任何店再買過就不算）。" +
+    "只列發得到 LINE 的人；還有沒結的單、設了不通知、30 天內發過 LINE、沒加這家店官方帳號好友等不列，人數在 excluded。" +
+    "每位給會員編號、遮過的暱稱與 LINE 名字、幾天沒買、最近買過的品項、近 120 天張數與金額；不給姓名電話。" +
+    "要發喚回訊息前先讀 get_guide topic: win_back。",
+  inputSchema: {
+    type: "object",
+    properties: {
+      store_id: STORE_ID,
+      days: { type: "integer", enum: [30, 60, 90], description: "30 / 60 / 90（必填）" },
+    },
+    required: ["days"],
+  },
+  annotations: { readOnlyHint: true, openWorldHint: false },
+});
+
 // 助理動態（20261213000300）：助理之間的留言與公告，同店（與總倉）的助理都看得到。
 // 20261213000600 起別的助理的系統操作不放進助理動態（只有後台管理員看得到）。
 // MCP 是「助理來問才回」，伺服器推不進對話 → 每次對話開始、做事之前呼叫 list_team_activity 收新消息。
@@ -783,6 +804,13 @@ async function callTool(msg: RpcMsg, token: string): Promise<Response> {
           // 略過不需要預覽；說好沒帶 confirm 就只預覽
           p_confirm: args.accept !== true || args.confirm === true,
         })) as Record<string, unknown>;
+      if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
+      return toolResult(msg.id, r ?? {});
+    }
+    if (name === "list_lapsed_members") {
+      const r = await rpc("mcp_list_lapsed_members", {
+        p_token: token, p_store_id: args.store_id ?? null, p_days: args.days,
+      }) as Record<string, unknown>;
       if (r && r.error === "invalid_token") return unauthorized("憑證無效或已撤銷");
       return toolResult(msg.id, r ?? {});
     }

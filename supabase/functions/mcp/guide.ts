@@ -39,6 +39,7 @@ export const GUIDE_RULES = `
 12. 推播：留言與發互助都會推手機通知給對方店長，所以要發給「對的人」——
    只跟某家店有關（例如松山轉貨給平鎮）→ post_team_message 帶 to_store「平鎮」，只有平鎮收到；
    發互助想讓特定店知道 → post_aid_surplus 帶 notify_stores；不指定才是全部人都收到。
+13. 店長要找很久沒來的客人、發訊息喚回 → 先讀 topic「win_back」照步驟做。
 `.trim();
 
 const TOPICS: Record<string, { title: string; body: string }> = {
@@ -109,6 +110,27 @@ const TOPICS: Record<string, { title: string; body: string }> = {
 5. 被擋時照 error 的訊息說明；多半是數量超過或日期不一致，重查 list_aid_surplus 再發。
 
 別家店發了什麼：list_aid_board。
+`.trim(),
+  },
+  win_back: {
+    title: "喚回很久沒來的客人",
+    body: `
+# 喚回很久沒來的客人（list_lapsed_members → send_line_message）
+
+1. 查名單：list_lapsed_members(store_id, days)。days 只能 30（30～59 天沒買）、60（60～89 天）、90（90 天以上）。
+   店長沒說就問要哪一段。帳號有好幾家店先確認是哪一家，一次只查一家。
+2. 告訴店長：這一段發得到幾位（reachable）、這次列了幾位（returned，最多 30）、
+   沒列的人數與原因（excluded：還有沒結的單、設了不通知、30 天內發過、沒加好友…）。
+3. 依每位的 recent_items（最近買過的品項）分成幾組（例如買熟食的一組、買生鮮的一組），每組寫一段文字。
+   一次 send_line_message 發的是同一段文字，所以一組發一次（一次最多 30 位），可以用 {name}（暱稱）、{store}（店名）。
+   不要寫客人的姓名、電話；不要答應店長沒說過的優惠。
+4. 每組各自預覽：send_line_message(store_id, member_nos = 那一組的 member_no, message, request_id: 新的 UUID)，不帶 confirm。
+   把每組的名單（LINE 名字）和文字給店長看。
+5. 店長明確說好才加 confirm: true（同一個 request_id）。沒說好就不要發。
+6. 發之前提醒店長：會用掉官方帳號的推播額度；LINE 發出去收不回來。
+7. 30 天內成功發過的人系統會自動排除。這批發完再查一次 list_lapsed_members，列出來的就是下一批。
+   發送失敗（failed）的人不會被排除，還會出現在名單上：先照失敗原因處理（見 topic「errors」），不要一直重發。
+8. recent_items、orders_120d、amount_120d 只算這家店的單；別家店買過什麼這裡看不到，也不要去問。
 `.trim(),
   },
   campaigns: {
