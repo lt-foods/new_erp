@@ -485,3 +485,9 @@ verify_jwt = false
 # 打（x-line-note-secret，同 line-note-worker 那把），也接受 service_role bearer；不驗 JWT。
 [functions.shopeefans-sync]
 verify_jwt = false
+
+# line-todo-notify：記事本漏單提醒（20261219000100）。兩種人打它，都不帶我們的 JWT：
+#   LINE 平台（webhook）→ 函式內驗 X-Line-Signature（LINE_TODO_CHANNEL_SECRET）；
+#   pg_cron 'line-todo-notify-tick' → x-line-note-secret（同 line-note-worker 那把）。
+[functions.line-todo-notify]
+verify_jwt = false
