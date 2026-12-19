@@ -350,6 +350,47 @@ test("排程：錯誤訊息裡的表情符號截斷也不會留下半個字元",
   assert.ok(!LONE.test(String(mark.args.p_error)));
 });
 
+test("截斷：疊加符號、超長組合表情有實際長度上限，且不留半個字元", () => {
+  const zalgo = "a" + "\u0301".repeat(20000);          // 一個「字」兩萬個 UTF-16 單位
+  const t1 = safeTruncate(zalgo + "後面", 20);
+  assert.ok(t1.length <= 20 * 4 + 41, `長度 ${t1.length}`);
+  const bigEmoji = Array(3000).fill("👨").join("\u200d"); // 一個超長 ZWJ 組合表情
+  for (const max of [1, 3, 20, 80]) {
+    const t2 = safeTruncate(bigEmoji, max);
+    assert.ok(t2.length <= max * 4 + 41, `max=${max} 長度 ${t2.length}`);
+    assert.ok(!LONE.test(t2), `max=${max} 有半個字元`);
+  }
+});
+
+test("訊息：特製超長留言夾在中間，前後都要列出", () => {
+  const its = [
+    item({ campaign_id: 1, commenter_name: "前面", text: "A+1" }),
+    item({ campaign_id: 1, commenter_name: "a" + "\u0301".repeat(50000), text: "x" + "\u0302".repeat(50000) }),
+    item({ campaign_id: 1, commenter_name: "後面", text: "B+1" }),
+    item({ campaign_id: 2, commenter_name: "別團", text: "C+1" }),
+  ];
+  const built = buildMessages(its, "https://example.test")!;
+  assert.deepEqual(built.shownIds, its.map((x) => x.item_id));
+  const all = built.texts.join("");
+  assert.ok(all.includes("・前面：A+1") && all.includes("・後面：B+1") && all.includes("・別團：C+1"));
+  for (const t of built.texts) { assert.ok(t.length <= MAX_MESSAGE_CHARS); assert.ok(!LONE.test(t)); }
+});
+
+test("訊息：一則連全新一段都放不下 → 跳過那則，前後照列，寫還有 1 則", () => {
+  const its = [
+    item({ campaign_id: 1, commenter_name: "前面", text: "A+1" }),
+    item({ campaign_id: 1, commenter_name: "太長", text: "長".repeat(80) }),
+    item({ campaign_id: 1, commenter_name: "後面", text: "B+1" }),
+    item({ campaign_id: 2, commenter_name: "別團", text: "C+1" }),
+  ];
+  const built = buildMessages(its, "https://example.test", 250)!;  // 每段上限調小到 250
+  assert.deepEqual(built.shownIds, [its[0].item_id, its[2].item_id, its[3].item_id]);
+  const all = built.texts.join("");
+  assert.ok(!all.includes("・太長"));
+  assert.match(all, /還有 1 則沒列出/);
+  for (const t of built.texts) assert.ok(t.length <= 250, `長度 ${t.length}`);
+});
+
 test("時間與網址格式", () => {
   assert.equal(formatTaipei("2026-12-18T16:00:00Z"), "12/19(六) 00:00");
   assert.equal(formatTaipei("2026-12-19T09:30:00+00:00"), "12/19(六) 17:30");

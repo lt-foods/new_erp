@@ -110,10 +110,29 @@ const segmenter = typeof Intl !== "undefined" && "Segmenter" in Intl
       .Segmenter(undefined, { granularity: "grapheme" })
   : null;
 
-/** 最多 max 個字（以看得到的字計），超過就截斷加「…」；不會留下半個字元 */
+/**
+ * 最多 max 個字（以看得到的字計），超過就截斷加「…」；不會留下半個字元。
+ * 另有實際長度硬上限 max×4+40（UTF-16 單位）：一個「字」可以疊上千個符號，
+ * 超過上限就改按 code point 切（code point 不會拆開代理對）。
+ */
 export function safeTruncate(s: string, max: number): string {
+  const budget = max * 4 + 40;   // +40：國旗、全家福這類正常組合表情一個就十幾個單位
   const chars = segmenter ? Array.from(segmenter.segment(s), (x) => x.segment) : Array.from(s);
-  return chars.length > max ? chars.slice(0, max).join("") + "…" : s;
+  let out = "";
+  let n = 0;
+  for (const g of chars) {
+    if (n >= max) return out + "…";
+    if (out.length + g.length > budget) {
+      for (const cp of Array.from(g)) {
+        if (out.length + cp.length > budget) break;
+        out += cp;
+      }
+      return out + "…";
+    }
+    out += g;
+    n++;
+  }
+  return s;
 }
 
 function oneLine(s: string | null, max: number): string {
@@ -138,7 +157,11 @@ export interface BuiltMessages {
  * 最多 MAX_MESSAGES_PER_PUSH 段。還放不下的寫「還有 N 則」，而且不算進 shownIds。
  * 沒有東西回 null（不發）。
  */
-export function buildMessages(items: NotifyItem[], baseUrl: string): BuiltMessages | null {
+export function buildMessages(
+  items: NotifyItem[],
+  baseUrl: string,
+  limit: number = MAX_MESSAGE_CHARS,   // 每段字數上限；測試可調小
+): BuiltMessages | null {
   if (!items || items.length === 0) return null;
 
   // 照 SQL 給的順序分團（SQL 已依收單時間排好）
@@ -162,12 +185,15 @@ export function buildMessages(items: NotifyItem[], baseUrl: string): BuiltMessag
 
   // 目前這段放得下嗎（最後一段要多留「還有 N 則」的位置）
   const fits = (extra: number) =>
-    cur.length + extra + (texts.length === MAX_MESSAGES_PER_PUSH - 1 ? tailReserve : 0) <= MAX_MESSAGE_CHARS;
+    cur.length + extra + (texts.length === MAX_MESSAGES_PER_PUSH - 1 ? tailReserve : 0) <= limit;
+  // 一則連「全新的一段」都放不下（正常不會發生，safeTruncate 有上限）→ 跳過這則，繼續列後面的
+  const contHeader = "【記事本漏單提醒】（續）";
+  const fitsEmpty = (extra: number) => contHeader.length + extra + tailReserve <= limit;
   // 開下一段；已經 5 段就停
   const nextMessage = (): boolean => {
     if (texts.length + 1 >= MAX_MESSAGES_PER_PUSH) return false;
     texts.push(cur);
-    cur = "【記事本漏單提醒】（續）";
+    cur = contHeader;
     return true;
   };
 
@@ -188,6 +214,7 @@ export function buildMessages(items: NotifyItem[], baseUrl: string): BuiltMessag
     let anyShown = false;  // 這團前面已經列過（換段時標「續」）
     for (const it of g.items) {
       const line = commentLine(it);
+      if (!fitsEmpty(head(true).length + line.length + link.length)) continue; // 不算列出，下次照樣不會列，但不擋後面
       const h = inCur ? "" : head(anyShown);
       if (fits(h.length + line.length + link.length)) {
         cur += h + line;
@@ -197,7 +224,7 @@ export function buildMessages(items: NotifyItem[], baseUrl: string): BuiltMessag
         inCur = false;
         if (!nextMessage()) { full = true; break; }
         const h2 = head(anyShown);
-        if (!fits(h2.length + line.length + link.length)) { full = true; break; }
+        if (!fits(h2.length + line.length + link.length)) continue; // 保險：理論上 fitsEmpty 已擋掉
         cur += h2 + line;
       }
       inCur = true;

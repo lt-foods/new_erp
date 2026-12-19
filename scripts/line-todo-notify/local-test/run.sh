@@ -52,6 +52,15 @@ sed 's/<門市名稱>/查無此店/g' "$ROOT/scripts/line-todo-notify/setup.sql"
 if "${PSQL[@]}" -d t -f "$WORK/setup-bad.sql" >/dev/null 2>&1; then echo "店名對不到卻沒擋"; exit 1; fi
 "${PSQL[@]}" -d t -f "$WORK/setup.sql"
 "${PSQL[@]}" -d t -f "$WORK/new-code.sql"
+# new-code.sql 裡註解起來的步驟 1、4、5 也實跑：取消註解後依序跑，每步都要剛好 1 列
+awk '/^-- 步驟/{on=1; print "\\echo " $0; next} /^$/{on=0} on && /^-- /{sub(/^-- /,""); print; next} {print}' "$WORK/new-code.sql" > "$WORK/new-code-all.sql"
+NC=$("${PSQL[@]}" -d t -f "$WORK/new-code-all.sql" | tr -d '\r')
+echo "$NC"
+[ "$(echo "$NC" | grep -cE '^\(1 [^)]*\)$')" = 4 ] || { echo "new-code.sql 每步應剛好 1 列"; exit 1; }
+echo "$NC" | grep -qE '\| *門市甲 *\| *t *\| *1 *\|' || { echo "步驟 5 應顯示：開啟、1 位有效收件人"; exit 1; }
+sed 's/門市甲/查無此店/g' "$WORK/new-code-all.sql" > "$WORK/new-code-bad.sql"
+[ "$("${PSQL[@]}" -d t -f "$WORK/new-code-bad.sql" | tr -d '\r' | grep -cE '^\(0 [^)]*\)$')" = 4 ] \
+  || { echo "店名打錯時每步應顯示 0 列"; exit 1; }
 "${PSQL[@]}" -d t -f "$ROOT/scripts/line-todo-notify/check.sql" >/dev/null
 "${PSQL[@]}" -d t -f "$ROOT/scripts/line-todo-notify/rollback.sql" >/dev/null
 LEFT=$("${PSQL[@]}" -d t -At -c "SELECT (SELECT count(*) FROM pg_class WHERE relname LIKE 'line\\_todo\\_notify%') || ',' || (SELECT count(*) FROM pg_proc WHERE proname LIKE '%line\\_todo\\_notify%') || ',' || (SELECT count(*) FROM cron.job WHERE jobname = 'line-todo-notify-tick')" | tr -d '\r')

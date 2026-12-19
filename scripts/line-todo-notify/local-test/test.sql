@@ -146,6 +146,18 @@ BEGIN
   ASSERT (SELECT count(*) FROM line_todo_notify_recipients) = 1, '仍只有 1 位收件人';
   -- 代碼夠亂：連產 200 組不重複
   ASSERT (SELECT count(DISTINCT public.line_todo_notify_new_bind_code(1)) FROM generate_series(1, 200)) = 200, '代碼重複';
+  -- 產新代碼時，舊的沒用掉的代碼立刻作廢（舊收件人不能拿舊代碼綁回來）
+  v_code  := public.line_todo_notify_new_bind_code(1);
+  v_code2 := public.line_todo_notify_new_bind_code(1);
+  ASSERT (SELECT count(*) FROM line_todo_notify_bind_codes
+           WHERE setting_id = 1 AND used_at IS NULL AND expires_at > NOW()) = 1, '同時只能有 1 組有效代碼';
+  ASSERT public.line_todo_notify_bind(u1, v_code) = FALSE, '被新代碼取代的舊代碼不該綁得到';
+  ASSERT (SELECT line_user_id FROM line_todo_notify_recipients WHERE setting_id = 1 AND active) = u1, '綁失敗不該動到收件人';
+  ASSERT public.line_todo_notify_bind(u2, v_code2) = TRUE, '最新那組要綁得到';
+  ASSERT public.line_todo_notify_bind(u1, v_code) = FALSE, '舊代碼事後也不能把舊的人綁回來';
+  ASSERT (SELECT line_user_id FROM line_todo_notify_recipients WHERE setting_id = 1 AND active) = u2, '收件人應是新的人';
+  -- 換回原收件人，後面的段落照舊
+  ASSERT public.line_todo_notify_bind(u1, public.line_todo_notify_new_bind_code(1)) = TRUE, '換回要綁得到';
   DELETE FROM line_todo_notify_bind_codes WHERE used_at IS NULL;
 END $$;
 

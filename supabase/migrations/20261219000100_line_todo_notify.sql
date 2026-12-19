@@ -595,6 +595,7 @@ GRANT EXECUTE ON FUNCTION public.line_todo_notify_mark(BIGINT, BOOLEAN, TEXT, BO
 -- 6. 綁定代碼
 -- ----------------------------------------------------------------------------
 -- 產一組代碼（XXXX-XXXX-XXXX，32 種字元 × 12 位 = 60 bits），回傳明碼一次，表裡只存雜湊。
+-- 每次產新的，同一設定之前沒用掉的代碼立刻作廢（同時只有一組有效）。
 -- 只在 SQL 視窗用（不給 service_role）。
 CREATE OR REPLACE FUNCTION public.line_todo_notify_new_bind_code(
   p_setting_id BIGINT,
@@ -619,6 +620,10 @@ BEGIN
   FOR i IN 0..11 LOOP
     v_code := v_code || substr(v_abc, (get_byte(v_raw, i) % 32) + 1, 1);
   END LOOP;
+  -- 同一設定之前還沒用掉的代碼一律作廢：否則舊收件人拿舊代碼能綁回來、把新的人擠掉
+  UPDATE line_todo_notify_bind_codes
+     SET expires_at = NOW()
+   WHERE setting_id = p_setting_id AND used_at IS NULL AND expires_at > NOW();
   INSERT INTO line_todo_notify_bind_codes (setting_id, code_hash, expires_at)
   VALUES (p_setting_id, sha256(convert_to(v_code, 'UTF8')), NOW() + p_valid);
   RETURN substr(v_code, 1, 4) || '-' || substr(v_code, 5, 4) || '-' || substr(v_code, 9, 4);
