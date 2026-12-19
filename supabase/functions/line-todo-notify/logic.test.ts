@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import {
   BIND_OK_TEXT, buildMessages, classifyPush, formatTaipei, handleRequest, LINE_PUSH_URL, LINE_REPLY_URL,
-  looksLikeBindCode, MAX_MESSAGE_CHARS, MAX_MESSAGES_PER_PUSH, type Deps, type NotifyItem, orderEntryUrl, verifySignature,
+  looksLikeBindCode, MAX_MESSAGE_CHARS, safeTruncate, MAX_MESSAGES_PER_PUSH, type Deps, type NotifyItem, orderEntryUrl, verifySignature,
 } from "./logic.ts";
 
 const SECRET = "test-channel-secret";
@@ -297,6 +297,57 @@ test("排程：拆段時一次 push 帶多個訊息物件、mark 只回報列出
   const mark = rpcCalls.find((c) => c.fn === "line_todo_notify_mark")!;
   const shown = mark.args.p_shown_item_ids as number[];
   assert.ok(shown.length > 0 && shown.length < 400);
+});
+
+// 落單的 surrogate（半個表情符號）
+const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+test("截斷：表情符號、組合表情不會被切成半個", () => {
+  for (let n = 1; n <= 30; n++) {
+    const t = safeTruncate("要兩包😀👨‍👩‍👧‍👦🇹🇼👍🏽".repeat(5), n);
+    assert.ok(!LONE.test(t), `n=${n} 有半個字元：${JSON.stringify(t)}`);
+  }
+  assert.equal(safeTruncate("😀😀😀", 2), "😀😀…");
+  assert.equal(safeTruncate("👨‍👩‍👧‍👦👨‍👩‍👧‍👦", 1), "👨‍👩‍👧‍👦…");
+  assert.equal(safeTruncate("短", 5), "短");
+});
+
+test("訊息：名字、原話、團名在表情符號位置被截斷也不會產生半個字元", () => {
+  const its: NotifyItem[] = [];
+  for (let i = 0; i < 300; i++) {
+    const pad = "x".repeat(i % 7);
+    its.push(item({
+      campaign_id: 700 + Math.floor(i / 40), campaign_name: pad + "😋".repeat(40),
+      commenter_name: pad + "🐱".repeat(30), text: pad + "我要😀".repeat(60),
+    }));
+  }
+  const built = buildMessages(its, "https://example.test")!;
+  for (const t of built.texts) {
+    assert.ok(!LONE.test(t), "訊息裡有半個字元");
+    assert.ok(t.length <= MAX_MESSAGE_CHARS);
+  }
+});
+
+test("排程：LINE 回 409（之前已收下）→ 算成功，但回報空清單，下個時段重列", async () => {
+  const its = [item(), item()];
+  const { deps, rpcCalls } = makeDeps({
+    rpcImpl: (fn) => (fn === "line_todo_notify_claim" ? [{ ...ROW, items: its }] : null),
+    fetchImpl: () => new Response("", { status: 409, headers: { "x-line-accepted-request-id": "abc" } }),
+  });
+  await handleRequest(tickReq(), deps);
+  const mark = rpcCalls.find((c) => c.fn === "line_todo_notify_mark")!;
+  assert.equal(mark.args.p_ok, true);
+  assert.deepEqual(mark.args.p_shown_item_ids, []);
+});
+
+test("排程：錯誤訊息裡的表情符號截斷也不會留下半個字元", async () => {
+  const { deps, rpcCalls } = makeDeps({
+    rpcImpl: (fn) => (fn === "line_todo_notify_claim" ? [ROW] : null),
+    fetchImpl: () => new Response("x" + "😀".repeat(400), { status: 500 }),
+  });
+  await handleRequest(tickReq(), deps);
+  const mark = rpcCalls.find((c) => c.fn === "line_todo_notify_mark")!;
+  assert.ok(!LONE.test(String(mark.args.p_error)));
 });
 
 test("時間與網址格式", () => {

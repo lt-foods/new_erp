@@ -335,6 +335,37 @@ REVOKE ALL ON FUNCTION public._line_todo_notify_was_notified(BIGINT, BIGINT) FRO
 
 
 -- ----------------------------------------------------------------------------
+-- 3b. 把「永遠不會再送出」的排隊訊息標成 gave_up：收件人停用／換人、設定停用、
+--     超過 expires_at、卡在 sending 超過 10 分鐘又已用完次數。
+--     prepare（評估時段之前）和 claim 都先跑這支；否則過期還沒作廢的批次會被
+--     _line_todo_notify_was_notified 當成「通知中」，把新時段吃掉。
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public._line_todo_notify_cancel_dead(p_now TIMESTAMPTZ)
+RETURNS VOID
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  UPDATE line_todo_notify_deliveries d
+     SET status = 'gave_up',
+         last_error = concat_ws('；', d.last_error,
+           CASE WHEN NOT r.active               THEN '收件人已停用或換人，未送的作廢'
+                WHEN NOT st.enabled             THEN '設定已停用，未送的作廢'
+                WHEN d.expires_at <= p_now      THEN '超過送出期限，不送'
+                ELSE '送出中斷、不確定有沒有送到' END)
+    FROM line_todo_notify_recipients r
+    JOIN line_todo_notify_settings st ON st.id = r.setting_id
+   WHERE r.id = d.recipient_id
+     AND d.status IN ('pending','failed','sending')
+     AND (NOT r.active OR NOT st.enabled
+          OR (d.expires_at <= p_now AND (d.status <> 'sending' OR d.claimed_at < p_now - INTERVAL '10 minutes'))
+          OR (d.status = 'sending' AND d.claimed_at < p_now - INTERVAL '10 minutes' AND d.attempts >= 3));
+END;
+$$;
+REVOKE ALL ON FUNCTION public._line_todo_notify_cancel_dead(TIMESTAMPTZ) FROM PUBLIC, anon, authenticated, service_role;
+
+
+-- ----------------------------------------------------------------------------
 -- 4. 排批次：看哪些時段到了，把該列的留言排進一個批次（每個設定每次最多一批）
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.line_todo_notify_prepare(p_now TIMESTAMPTZ DEFAULT NOW())
@@ -351,6 +382,9 @@ DECLARE
   c        RECORD;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('line_todo_notify_prepare'));
+
+  -- 先清掉永遠不會送出的排隊訊息，免得它們被當成「已通知」吃掉這次的時段
+  PERFORM public._line_todo_notify_cancel_dead(p_now);
 
   -- 舊紀錄只留 60 天
   DELETE FROM line_todo_notify_batches WHERE created_at < p_now - INTERVAL '60 days';
@@ -446,20 +480,7 @@ DECLARE
   v_set   BIGINT;
   v_cand  BIGINT[];
 BEGIN
-  UPDATE line_todo_notify_deliveries d
-     SET status = 'gave_up',
-         last_error = concat_ws('；', d.last_error,
-           CASE WHEN NOT r.active               THEN '收件人已停用或換人，未送的作廢'
-                WHEN NOT st.enabled             THEN '設定已停用，未送的作廢'
-                WHEN d.expires_at <= p_now      THEN '超過送出期限，不送'
-                ELSE '送出中斷、不確定有沒有送到' END)
-    FROM line_todo_notify_recipients r
-    JOIN line_todo_notify_settings st ON st.id = r.setting_id
-   WHERE r.id = d.recipient_id
-     AND d.status IN ('pending','failed','sending')
-     AND (NOT r.active OR NOT st.enabled
-          OR (d.expires_at <= p_now AND (d.status <> 'sending' OR d.claimed_at < p_now - INTERVAL '10 minutes'))
-          OR (d.status = 'sending' AND d.claimed_at < p_now - INTERVAL '10 minutes' AND d.attempts >= 3));
+  PERFORM public._line_todo_notify_cancel_dead(p_now);
 
   WITH due AS (
     SELECT d.id
@@ -655,7 +676,9 @@ GRANT EXECUTE ON FUNCTION public.line_todo_notify_bind(TEXT, TEXT) TO service_ro
 -- ----------------------------------------------------------------------------
 -- 7. 排程：每 5 分鐘排批次；有要送的才叫雲端函式（沿用 _line_note_tick / _market_ai_tick 的做法）
 -- ----------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION public._line_todo_notify_tick()
+-- 舊版（無參數）若在某個環境被貼過，先拿掉；排程呼叫 _line_todo_notify_tick() 會用到新版的預設值
+DROP FUNCTION IF EXISTS public._line_todo_notify_tick();
+CREATE OR REPLACE FUNCTION public._line_todo_notify_tick(p_now TIMESTAMPTZ DEFAULT NOW())   -- p_now 只給測試用
 RETURNS VOID
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = public
@@ -665,7 +688,7 @@ DECLARE
   v_secret TEXT;
 BEGIN
   BEGIN
-    PERFORM public.line_todo_notify_prepare(NOW());
+    PERFORM public.line_todo_notify_prepare(p_now);
   EXCEPTION WHEN OTHERS THEN
     RAISE WARNING 'line-todo-notify-tick: 排批次失敗：%', SQLERRM;
   END;
@@ -673,8 +696,8 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM line_todo_notify_deliveries d
      WHERE d.status = 'pending'
-        OR (d.status = 'failed'  AND d.next_try_at <= NOW())
-        OR (d.status = 'sending' AND d.claimed_at  <  NOW() - INTERVAL '10 minutes'))
+        OR (d.status = 'failed'  AND d.next_try_at <= p_now)
+        OR (d.status = 'sending' AND d.claimed_at  <  p_now - INTERVAL '10 minutes'))
      -- 過期、停用的也會叫一次，讓 claim 把它們標掉
   THEN
     RETURN;
@@ -696,7 +719,7 @@ BEGIN
   );
 END;
 $$;
-REVOKE ALL ON FUNCTION public._line_todo_notify_tick() FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._line_todo_notify_tick(TIMESTAMPTZ) FROM PUBLIC, anon, authenticated, service_role;
 
 SELECT cron.unschedule('line-todo-notify-tick')
  WHERE EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'line-todo-notify-tick');

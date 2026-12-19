@@ -9,7 +9,9 @@
 SELECT cron.unschedule('line-todo-notify-tick')
  WHERE EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'line-todo-notify-tick');
 
+DROP FUNCTION IF EXISTS public._line_todo_notify_tick(TIMESTAMPTZ);
 DROP FUNCTION IF EXISTS public._line_todo_notify_tick();
+DROP FUNCTION IF EXISTS public._line_todo_notify_cancel_dead(TIMESTAMPTZ);
 DROP FUNCTION IF EXISTS public.line_todo_notify_bind(TEXT, TEXT);
 DROP FUNCTION IF EXISTS public.line_todo_notify_new_bind_code(BIGINT, INTERVAL);
 DROP FUNCTION IF EXISTS public.line_todo_notify_mark(BIGINT, BOOLEAN, TEXT, BOOLEAN, BIGINT[]);

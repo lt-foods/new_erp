@@ -103,10 +103,23 @@ export function formatTaipei(iso: string | null): string {
   return `${d.getUTCMonth() + 1}/${d.getUTCDate()}(${wd}) ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
+// 依「看得到的字」切（表情符號、組合字不會被切成半個）：Intl.Segmenter 沒有就退回 code point。
+// 切成半個字元（落單的 surrogate）會讓 LINE 整則拒收、資料庫也存不進去。
+const segmenter = typeof Intl !== "undefined" && "Segmenter" in Intl
+  ? new (Intl as unknown as { Segmenter: new (l?: string, o?: { granularity: string }) => { segment(s: string): Iterable<{ segment: string }> } })
+      .Segmenter(undefined, { granularity: "grapheme" })
+  : null;
+
+/** 最多 max 個字（以看得到的字計），超過就截斷加「…」；不會留下半個字元 */
+export function safeTruncate(s: string, max: number): string {
+  const chars = segmenter ? Array.from(segmenter.segment(s), (x) => x.segment) : Array.from(s);
+  return chars.length > max ? chars.slice(0, max).join("") + "…" : s;
+}
+
 function oneLine(s: string | null, max: number): string {
   const t = (s ?? "").replace(/\s+/g, " ").trim();
   if (!t) return "（空白）";
-  return t.length > max ? t.slice(0, max) + "…" : t;
+  return safeTruncate(t, max);
 }
 
 export function orderEntryUrl(base: string, campaignId: number): string {
@@ -237,6 +250,7 @@ export async function runTick(deps: Deps): Promise<{ sent: number; failed: numbe
       continue;
     }
     let verdict: "ok" | "retry" | "permanent";
+    let accepted409 = false;
     let err = "";
     try {
       const res = await deps.fetch(LINE_PUSH_URL, {
@@ -252,14 +266,17 @@ export async function runTick(deps: Deps): Promise<{ sent: number; failed: numbe
         }),
       });
       verdict = classifyPush(res.status, res.headers);
-      if (verdict !== "ok") err = `LINE ${res.status}: ${(await res.text()).slice(0, 300)}`;
+      // 409＝同一把 retry key 之前已收下；但那一次實際列了哪幾則不知道（重試前內容可能變了），
+      // 所以回報空清單：全部當「沒列出」，下個時段重列。寧可重複一次，不可漏。
+      accepted409 = res.status === 409 && verdict === "ok";
+      if (verdict !== "ok") err = `LINE ${res.status}: ${safeTruncate(await res.text(), 300)}`;
     } catch (e) {
       verdict = "retry";
-      err = `連線失敗：${String((e as Error)?.message ?? e).slice(0, 300)}`;
+      err = `連線失敗：${safeTruncate(String((e as Error)?.message ?? e), 300)}`;
     }
     if (verdict === "ok") {
       await deps.rpc("line_todo_notify_mark", {
-        p_delivery_id: row.delivery_id, p_ok: true, p_shown_item_ids: built.shownIds,
+        p_delivery_id: row.delivery_id, p_ok: true, p_shown_item_ids: accepted409 ? [] : built.shownIds,
       });
       sent++;
     } else {
