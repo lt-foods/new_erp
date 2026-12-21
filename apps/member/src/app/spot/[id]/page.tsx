@@ -1,6 +1,7 @@
 "use client";
 
 import { thumb } from "@/lib/imageUrl";
+import ImageZoomViewer from "@/components/ImageZoomViewer";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useParams, useRouter } from "next/navigation";
@@ -406,29 +407,9 @@ function ImageStrip({ images }: { images: string[] }) {
       )}
       {/* 點圖放大：照抄團購商品頁 CampaignDetailClient 的黑底大圖 */}
       <Portal enabled={!!zoomSrc}>
-        <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90"
-          onClick={() => setZoomSrc(null)}
-        >
-          <button
-            type="button"
-            aria-label="關閉"
-            onClick={() => setZoomSrc(null)}
-            className="absolute right-4 flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-[20px] text-white backdrop-blur"
-            style={{ top: "calc(env(safe-area-inset-top) + 12px)" }}
-          >
-            ✕
-          </button>
-          {zoomSrc && (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={thumb(zoomSrc, 1600) ?? undefined}
-              alt=""
-              onClick={(e) => e.stopPropagation()}
-              className="max-h-[90vh] max-w-[94vw] object-contain"
-            />
-          )}
-        </div>
+        {zoomSrc && (
+          <ImageZoomViewer src={thumb(zoomSrc, 1600) ?? zoomSrc} onClose={() => setZoomSrc(null)} />
+        )}
       </Portal>
     </div>
   );
