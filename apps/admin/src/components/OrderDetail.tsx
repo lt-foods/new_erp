@@ -1100,6 +1100,8 @@ export function OrderDetail({
   const canUndoPickup =
     role !== null &&
     ["owner", "admin", "hq_manager", "store_manager", ""].includes(role) &&
+    // 店長只能撤銷自己店取貨的單；沒綁分店或含總倉的帳號不限（對齊 _is_branch_scoped_user）
+    (role !== "store_manager" || userStores.length === 0 || isWarehouseMember || isStoreOfThisOrder) &&
     items.some((it) => it.status === "picked_up") &&
     !["cancelled", "expired", "transferred_out"].includes(head.status);
   const memberLabel = head.member
