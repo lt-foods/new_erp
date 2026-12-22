@@ -9,11 +9,12 @@ template 是「已套完全部舊 migration、還沒套 20261222000200、沒有�
 每個案例都是獨立交易：設身分 → 執行 → SET CONSTRAINTS ALL IMMEDIATE（等同提交時檢查）
 → 驗證 → ROLLBACK，所以案例之間互不影響。
 """
-import argparse, json, os, pathlib, re, subprocess, sys
+import argparse, json, os, pathlib, queue, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-MIG = ROOT / 'supabase/migrations/20261222000200_branch_finance_scope.sql'
+MIG = pathlib.Path(os.environ.get('FSCOPE_MIGRATION') or ROOT / 'supabase/migrations/20261222000200_branch_finance_scope.sql')
 ROLLBACK = HERE.parent / 'rollback.sql'
 T = "'11111111-1111-1111-1111-111111111111'"
 OP = "'33333333-3333-3333-3333-333333333333'"
@@ -123,6 +124,22 @@ case('部分退款：自己店單、別家會員', '甲店長', f"SELECT rpc_wal
 case('部分退款：別家店單、別家會員', '甲店長', f"SELECT rpc_wallet_partial_refund(9103,50,'測試原因',{OP})", NW)
 case('沖銷：自己店單付款、別家會員', '甲店長', f"SELECT rpc_wallet_pay_order(9102,200,{OP}); SELECT rpc_wallet_reverse({T},(SELECT max(id) FROM wallet_ledger),'測試原因',{OP})", None, bal(9021, 800))
 case('沖銷：別家店單付款、別家會員', '甲店長', f"SELECT rpc_wallet_reverse({T},9,'測試原因',{OP})", NW)
+PAY = f"RAW SELECT rpc_wallet_pay_order(9102,200,{OP})"
+def REV(typ): return f"SELECT rpc_wallet_reverse({T},(SELECT max(id) FROM wallet_ledger WHERE source_type='customer_order' AND source_id=9102 AND type='{typ}'),'測試原因',{OP})"
+def REF(n): return f"SELECT rpc_wallet_refund({T},9021,{n},'customer_order',9102,'測試原因',{OP})"
+GONE = '已經退過'
+case('沖銷：付 200、退 200、再沖銷扣款', '甲店長', f"{PAY}; {REF(200)}; {REV('spend')}", GONE)
+case('沖銷：付 200、部分退 100、再沖銷扣款', '甲店長', f"{PAY}; SELECT rpc_wallet_partial_refund(9102,100,'測試原因',{OP}); {REV('spend')}", GONE)
+case('沖銷：分兩次付、退 100、沖銷後一筆 150', '甲店長', f"RAW SELECT rpc_wallet_pay_order(9102,50,{OP}); SELECT rpc_wallet_pay_order(9102,150,{OP}); {REF(100)}; {REV('spend')}", GONE)
+case('沖銷：分兩次付、沖銷其中一筆', '甲店長', f"RAW SELECT rpc_wallet_pay_order(9102,50,{OP}); SELECT rpc_wallet_pay_order(9102,150,{OP}); {REV('spend')}", None, bal(9021, 750))
+case('沖銷：分兩次付、退 50、沖銷後一筆 150 剛好歸零', '甲店長', f"RAW SELECT rpc_wallet_pay_order(9102,50,{OP}); SELECT rpc_wallet_pay_order(9102,150,{OP}); {REF(50)}; {REV('spend')}", None, bal(9021, 800))
+case('沖銷：部分退款按錯、沖銷那筆退款', '甲店長', f"{PAY}; SELECT rpc_wallet_partial_refund(9102,100,'測試原因',{OP}); {REV('refund')}", None, bal(9021, 600))
+case('沖銷：沖銷退款後會超過訂單金額', '甲店長', f"{PAY}; {REF(200)}; SELECT rpc_wallet_spend({T},9021,200,'customer_order',9102,{OP}); {REV('refund')}", '超過這張訂單的金額')
+AID = '只有取消或退回互助單'
+case('互助單：沒有取消就直接整筆退', '甲店長', f"SELECT rpc_wallet_refund({T},9021,200,'customer_order',9202,'測試原因',{OP})", AID)
+case('互助單：已收到、沒有退回就直接整筆退', '甲店長', f"SELECT rpc_wallet_refund({T},9023,200,'customer_order',9204,'測試原因',{OP})", AID)
+case('互助單：取消後再直接退一次', '甲店長', f"SELECT rpc_cancel_aid_order(9202,'測試原因',{OP}); SELECT rpc_wallet_refund({T},9021,200,'customer_order',9202,'測試原因',{OP})", '超過這張訂單付過')
+case('互助單：接收店自己退回', '乙店長', f"SELECT rpc_return_aid_order(9204,'測試原因',{OP})", None, bal(9023, 1000))
 case('撤銷取貨：自己店單、別家會員', '甲店長', f"SELECT rpc_undo_pickup(9105,{OP},'測試原因')", None, bal(9022, 800))
 case('復原取消單：自己店單、別家會員', '甲店長', f"SELECT rpc_restore_cancelled_order(9106,{OP},'測試原因')", None, bal(9023, 600))
 case('互助取消：轉出店取消、退接收店會員', '甲店長', f"SELECT rpc_cancel_aid_order(9202,'測試原因',{OP})", None, bal(9021, 1000))
@@ -267,6 +284,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--psql', default='psql'); ap.add_argument('--port', type=int, required=True)
     ap.add_argument('--template', required=True); ap.add_argument('--keep', action='store_true')
+    ap.add_argument('--jobs', type=int, default=8)
     a = ap.parse_args(); pg = Pg(a); sys.stdout.reconfigure(encoding='utf8')
     P, G = 'fscope_plain', 'fscope_guard'
     for d in (P, G):
@@ -277,6 +295,20 @@ def main():
     for _ in range(2):      # 套兩次＝可重貼
         _, e = pg(G, '-v', 'ON_ERROR_STOP=1', '-f', str(MIG))
         if e: sys.exit('migration 失敗：' + e)
+    # 第三、四段平行跑：每條線各用一份複製庫，才不會互相等鎖
+    n = max(1, a.jobs); pool = queue.Queue()
+    for k in range(n):
+        for d in (P, G):
+            pg('postgres', '-c', f'DROP DATABASE IF EXISTS {d}_{k}')
+            _, e = pg('postgres', '-c', f'CREATE DATABASE {d}_{k} TEMPLATE {d}')
+            if e: sys.exit('複製庫失敗：' + e)
+        pool.put(k)
+    def par(fn, items):
+        def one(x):
+            k = pool.get()
+            try: return fn(x, f'{P}_{k}', f'{G}_{k}')
+            finally: pool.put(k)
+        with ThreadPoolExecutor(n) as ex: return list(ex.map(one, items))
     bad = 0
     def report(ok, name, detail=''):
         nonlocal bad
@@ -301,22 +333,23 @@ def main():
     for i in other: print('   -', C[i][0], '|', p[i][0][:70])
 
     print('== 三、總部／空角色／無 JWT／service_role：有裝沒裝結果逐案相同 ==')
-    for who in HQ:
-        cs = [(n, who, s, None, k) for n, _, s, _, k in C if not n.startswith('擋下後')]
-        x, y = run(pg, G, cs), run(pg, P, cs)
+    def hq(who, dp, dg):
+        cs = [(c[0], who, c[2], None, c[4]) for c in C if not c[0].startswith('擋下後')]
+        return who, cs, run(pg, dg, cs), run(pg, dp, cs)
+    for who, cs, x, y in par(hq, HQ):
         diff = [(c[0], u, v) for c, u, v in zip(cs, x, y) if (norm(u[0]), u[1]) != (norm(v[0]), v[1])]
-        mine = [c[0] for c, u in zip(cs, x) if u[0] and ('分店帳號' in u[0] or '不是你的店' in u[0] or '至少要有一位是自己店' in u[0]) and '只能替自己店' not in u[0]]
         ok = sum(1 for u in x if u[0] is None)
         report(not diff and len(x) == len(cs), f'{who}：{len(cs)} 案相同（其中 {ok} 案成功執行）', diff[:3] or '')
 
     print('== 四、逐一拿掉每個觸發器，都要有案例變紅 ==')
     trg, _ = pg(G, '-c', "SELECT t.tgrelid::regclass||' '||t.tgname FROM pg_trigger t JOIN pg_proc f ON f.oid=t.tgfoid WHERE f.proname LIKE '\\_finance\\_scope\\_%' ORDER BY 1")
-    for line in trg.split('\n'):
-        if not line.strip(): continue
+    def off(line, dp, dg):
         tbl, tg = line.split(' ')
-        pg(G, '-c', f'ALTER TABLE {tbl} DISABLE TRIGGER {tg}')
-        r = run(pg, G, C)
-        pg(G, '-c', f'ALTER TABLE {tbl} ENABLE TRIGGER {tg}')
+        pg(dg, '-c', f'ALTER TABLE {tbl} DISABLE TRIGGER {tg}')
+        r = run(pg, dg, C)
+        pg(dg, '-c', f'ALTER TABLE {tbl} ENABLE TRIGGER {tg}')
+        return tbl, tg, r
+    for tbl, tg, r in par(off, [x for x in trg.split('\n') if x.strip()]):
         red = [c[0] for c, (e, k), (e0, _) in zip(C, r, g) if norm(e) != norm(e0)]
         report(bool(red), f'{tbl}.{tg}', f'{len(red)} 案變紅：{red[0]}' if red else '沒有案例變紅')
 
@@ -328,6 +361,8 @@ def main():
         _, e = pg(G, '-v', 'ON_ERROR_STOP=1', '-f', str(ROLLBACK))
         if e: report(False, 'rollback', e)
     report(pg(G, '-c', snap)[0] == pg(P, '-c', snap)[0], '退回後，所有觸發器與函式跟沒裝之前逐字相同')
+    for k in range(n):
+        for d in (P, G): pg('postgres', '-c', f'DROP DATABASE IF EXISTS {d}_{k}')
     if not a.keep:
         for d in (P, G): pg('postgres', '-c', f'DROP DATABASE IF EXISTS {d}')
     print(f'== 結束：{"全部通過" if not bad else str(bad) + " 項失敗"} ==')

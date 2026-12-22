@@ -33,6 +33,8 @@
 -- ⚠ 兩個延後到交易結尾才檢查的觸發器（wallet_balances、picking_wave_items）：
 --   合併會員與會員搬店都是「先改餘額／撿貨列，最後才寫紀錄」，當下看不到憑據。
 --   不成立時整筆交易一起退回，餘額與流水不會只動一邊。
+--   反過來：之後的 migration／函式若在同一筆交易裡「先改這兩張表的資料、再 ALTER TABLE
+--   這兩張表」會失敗（還有待檢查的事件）。請分成兩筆交易，或先 SET CONSTRAINTS ALL IMMEDIATE。
 -- ⚠ wallet_ledger / members / points_ledger / picking_wave_audit_log 會被既有函式
 --   ALTER TABLE ... DISABLE TRIGGER，⛔ 不可以在這幾張表上加延後觸發器
 --   （有待觸發事件時 ALTER TABLE 會失敗）。
@@ -194,8 +196,10 @@ $$;
 --    ① 取貨店是自己店的會員：照舊。
 --    ② 不是自己店的會員：只放行「自己店訂單」的付款／退款／沖銷，而且訂單必須真的是
 --       這位會員的、金額不能超過訂單本身的付款紀錄。加值與調整跟訂單無關，不放行。
+--       不論退款或沖銷，這張訂單的淨扣款都要落在 0 ～ 訂單金額之間。
 --    ③ 互助單由轉出店取消／退回時，系統會把接收店客人預付的儲值金退回去 —— 只放行
---       「整筆退回、剛好等於該訂單已付的儲值金」。
+--       「整筆退回、剛好等於該訂單已付的儲值金」，而且那張訂單要在同一筆交易裡變成已取消
+--       （取消是先退款才改狀態，所以留到交易結尾、由第 6 段檢查）。
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public._finance_scope_wallet_ledger()
 RETURNS trigger
@@ -266,10 +270,6 @@ BEGIN
            AND s.pickup_store_id = ANY (v_stores));
     END IF;
 
-    IF v_mine AND NEW.type = 'reversal' THEN
-      RETURN NEW;
-    END IF;
-
     IF v_mine THEN
       SELECT COALESCE(-SUM(w.change), 0) INTO v_net
         FROM wallet_ledger w
@@ -286,7 +286,16 @@ BEGIN
         RAISE EXCEPTION '退回的儲值金超過這張訂單付過的金額，請聯絡總部處理';
       END IF;
 
-      -- 不能扣超過訂單金額；復原取消單時重扣的是原本付過的 wallet_paid_amount
+      -- 沖銷一筆扣款＝把錢還給客人：這張訂單已經退過的部分不能再還一次
+      IF NEW.type = 'reversal' AND NEW.change > 0 THEN
+        IF NEW.change <= v_net THEN
+          RETURN NEW;
+        END IF;
+        RAISE EXCEPTION '這張訂單的儲值金已經退過，不能再沖銷整筆扣款，請聯絡總部處理';
+      END IF;
+
+      -- 扣款，或沖銷一筆退款（等於再扣一次）：不能扣超過訂單金額；
+      -- 復原取消單時重扣的是原本付過的 wallet_paid_amount
       SELECT GREATEST(
                COALESCE(SUM(i.qty * i.unit_price), 0)
                  + COALESCE(v_order.shipping_fee, 0)
@@ -310,6 +319,7 @@ $$;
 -- ----------------------------------------------------------------------------
 -- 6. 儲值金餘額（交易結尾檢查）：別家會員的餘額變動，一定要有同一筆交易的
 --    流水或合併紀錄對得上；那兩張表各自已經檢查過歸屬。
+--    退的若是別家店的互助單，那張訂單必須在同一筆交易裡變成已取消。
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public._finance_scope_wallet_balance()
 RETURNS trigger
@@ -334,6 +344,19 @@ BEGIN
   END IF;
   IF public._finance_scope_is_my_member(v_row.member_id) THEN
     RETURN NULL;
+  END IF;
+
+  IF EXISTS (
+       SELECT 1 FROM wallet_ledger w
+         JOIN customer_orders o ON o.id = w.source_id AND o.tenant_id = w.tenant_id
+        WHERE w.tenant_id = v_row.tenant_id
+          AND w.member_id = v_row.member_id
+          AND w.created_at = NOW()
+          AND w.type = 'refund'
+          AND w.source_type = 'customer_order'
+          AND (o.pickup_store_id = ANY (public._jwt_store_ids())) IS NOT TRUE
+          AND (o.status = 'cancelled' AND o.cancelled_at = NOW()) IS NOT TRUE) THEN
+    RAISE EXCEPTION '這張訂單不是你的店的，只有取消或退回互助單時才能退回儲值金';
   END IF;
 
   IF TG_OP <> 'DELETE' AND EXISTS (
