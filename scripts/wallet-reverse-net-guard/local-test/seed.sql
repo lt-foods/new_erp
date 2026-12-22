@@ -47,6 +47,9 @@ SELECT rpc_wallet_pay_order(o,200,'22222222-2222-2222-2222-222222222222') FROM u
 SELECT rpc_receive_transfer(9001,'[{"transfer_item_id":9001,"qty_received":2}]'::jsonb,'22222222-2222-2222-2222-222222222222');
 SELECT rpc_record_pickup(2006,ARRAY[20006]::bigint[],'22222222-2222-2222-2222-222222222222');
 UPDATE customer_orders SET status='ready' WHERE id=2008;
+-- 2013：付過款、狀態是已取消、沒有退款紀錄
+SELECT rpc_wallet_pay_order(2013,200,'22222222-2222-2222-2222-222222222222');
+UPDATE customer_orders SET status='cancelled', cancelled_at=now() WHERE id=2013;
 
 -- ---------- 測試小工具 ----------
 CREATE SCHEMA t;

@@ -12,7 +12,7 @@ BEGIN
     FROM pg_proc p
    WHERE p.oid = to_regprocedure('public.rpc_wallet_reverse(uuid,bigint,text,uuid)');
   IF v_md5 IS NULL OR v_md5 NOT IN ('15a9f7ab5feb4bc1e1e75db02386cdf6',   -- 底版 20260902040000
-                                    'b57422fd706e908824c5c829937228ac') THEN -- 新版 20261222000400
+                                    '415227b208d0c1535c539c07522f63e6') THEN -- 新版 20261222000400
     RAISE EXCEPTION '前置檢查未通過，本檔沒有執行：rpc_wallet_reverse 已被別的改動換過，直接退回會蓋掉它（%）',
       COALESCE(v_md5, '找不到函式');
   END IF;

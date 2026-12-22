@@ -22,6 +22,7 @@ def jwt(role, stores=None):
 OWNER, STORE = jwt('owner'), jwt('store_manager', ['測試甲店'])
 
 def blocked(x): return f'這張訂單已經退過 {x} 元，不能再整筆沖銷。要全部退回，請先沖銷那筆退款，再沖銷這筆扣款。'
+def cancelled(x): return f'這張訂單已經取消，儲值金已經退過 {x} 元，不用再沖銷。'
 def pay(n, amt=200): return f'SELECT rpc_wallet_pay_order({2000+n},{amt},{OP})'
 def refund(n, amt=100): return f"SELECT rpc_wallet_partial_refund({2000+n},{amt},'測試退款原因',{OP})"
 def rev(n, typ='spend', k=1): return f"SELECT t.rev(t.lid({2000+n},'{typ}',{k}))"
@@ -45,9 +46,12 @@ case('先沖銷退款、再沖銷扣款→剛好全退', 4, [(pay(4), OK), (refu
 case('同單兩筆扣款各自沖銷→都過', 5, [(pay(5, 120), OK), (pay(5, 80), OK), (rev(5, k=2), OK), (rev(5), OK)], '0|0|unpaid', 1000)
 case('同單兩筆扣款、退過50→沖銷一筆過、另一筆擋', 5, [(pay(5, 120), OK), (pay(5, 80), OK), (refund(5, 50), OK), (rev(5), OK), (rev(5, k=2), blocked(50))], '30|30|paid', 970, True)
 case('撤銷取貨自動退款後沖銷→擋', 6, [(f"SELECT rpc_undo_pickup(2006,{OP},'測試')", OK), (rev(6), blocked(200))], '0|0|unpaid', 1000, True)
-case('取消訂單自動退款後沖銷→擋', 7, [(pay(7), OK), (f"SELECT rpc_cancel_aid_order(2007,'測試',{OP})", OK), (rev(7), blocked(200))], None, 1000, True)
+case('取消訂單自動退款後沖銷→擋', 7, [(pay(7), OK), (f"SELECT rpc_cancel_aid_order(2007,'測試',{OP})", OK), (rev(7), cancelled(200))], None, 1000, True)
+case('部分退款後取消、沖銷→擋，金額是合計', 7, [(pay(7), OK), (refund(7, 50), OK), (f"SELECT rpc_cancel_aid_order(2007,'測試',{OP})", OK), (rev(7), cancelled(200))], None, 1000, True)
+case('已取消但沒退過→沖銷照過', 13, [(rev(13), OK)], '0|0|unpaid', 1000)
+case('已取消→沖銷退款照舊不擋', 7, [(pay(7), OK), (f"SELECT rpc_cancel_aid_order(2007,'測試',{OP})", OK), (rev(7, 'refund'), OK)], '200|400|paid', 800)
 case('取消後復原（重新扣款）→沖銷新的那筆過', 7, [(pay(7), OK), (f"SELECT rpc_cancel_aid_order(2007,'測試',{OP})", OK), (f"SELECT rpc_restore_cancelled_order(2007,{OP},'測試復原')", OK), (rev(7, k=-1), OK)], '0|0|unpaid', 1000)
-case('互助單退回自動退款後沖銷→擋', 8, [(f"SELECT rpc_return_aid_order(2008,'測試原因',{OP})", OK), (rev(8), blocked(200))], None, 1000, True)
+case('互助單退回自動退款後沖銷→擋', 8, [(f"SELECT rpc_return_aid_order(2008,'測試原因',{OP})", OK), (rev(8), cancelled(200))], None, 1000, True)
 case('整筆退完又重新付款→沖銷新的那筆過', 9, [(pay(9), OK), (refund(9, 200), OK), (pay(9), OK), (rev(9, k=2), OK)], '0|0|unpaid', 1000)
 case('整筆退完又重新付款→沖銷新的之後，舊的那筆擋', 9, [(pay(9), OK), (refund(9, 200), OK), (pay(9), OK), (rev(9, k=2), OK), (rev(9), blocked(200))], '0|0|unpaid', 1000, True)
 case('會員合併後、退過→沖銷擋', 10, [(pay(10), OK), (refund(10), OK), (f"SELECT rpc_merge_member(1010,1910,{OP},'測試合併')", OK), (rev(10), blocked(100))], '100|100|paid', 1900, True, 1910)
@@ -235,12 +239,13 @@ def main():
             y = conc_owner_changed(db); red = ['訂單與扣款分屬兩位會員'] if blocked(100) not in y[1] else []
         pg('postgres', '-c', f'DROP DATABASE {db}')
         return bool(red), name, (f'{len(red)} 案變紅：{red[0]}' if red else '沒有案例變紅')
-    M = [('不鎖訂單', "PERFORM 1 FROM customer_orders\n     WHERE id = v_orig.source_id AND tenant_id = p_tenant_id FOR UPDATE;", 'NULL;', 'conc'),
+    M = [('不鎖訂單', "SELECT status INTO v_order_status FROM customer_orders\n     WHERE id = v_orig.source_id AND tenant_id = p_tenant_id FOR UPDATE;", 'NULL;', 'conc'),
          ('不算沖銷列', 'COALESCE(w.reverses, w.id)', 'w.id', 'solo'),
          ('不算退款', "o.type        IN ('spend','refund')", "o.type        IN ('spend')", 'solo'),
          ('剛好等於也擋', 'v_order_net < -v_orig.change', 'v_order_net <= -v_orig.change', 'solo'),
          ('不分訂單', 'AND o.source_id   = v_orig.source_id;', ';', 'solo'),
-         ('金額不去零', 'trim_scale(v_order_refunded)', 'v_order_refunded', 'solo')]
+         ('不分已取消', "v_order_status = 'cancelled'", 'FALSE', 'solo'),
+         ('金額不去零', "再沖銷這筆扣款。',\n        trim_scale(v_order_refunded)", "再沖銷這筆扣款。',\n        v_order_refunded", 'solo')]
     for ok, name, d in map(mut, enumerate(M)): report(ok, name, d)
 
     for d, _ in dbs: pg('postgres', '-c', f'DROP DATABASE IF EXISTS {d}')

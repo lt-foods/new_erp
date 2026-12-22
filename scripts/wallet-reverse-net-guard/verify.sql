@@ -2,7 +2,7 @@
 SELECT 1 AS "序", '沖銷功能是新版' AS "檢查項目",
        CASE WHEN (SELECT md5(regexp_replace(regexp_replace(p.prosrc, '--[^\n]*', '', 'g'), '\s+', '', 'g'))
                     FROM pg_proc p
-                   WHERE p.oid = to_regprocedure('public.rpc_wallet_reverse(uuid,bigint,text,uuid)')) = 'b57422fd706e908824c5c829937228ac'
+                   WHERE p.oid = to_regprocedure('public.rpc_wallet_reverse(uuid,bigint,text,uuid)')) = '415227b208d0c1535c539c07522f63e6'
             THEN '通過' ELSE '不通過' END AS "結果"
 UNION ALL
 SELECT 2, '沖銷功能只有一支，沒有重複',

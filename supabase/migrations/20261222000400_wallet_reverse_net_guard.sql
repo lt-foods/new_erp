@@ -26,7 +26,7 @@ BEGIN
     FROM pg_proc p
    WHERE p.oid = to_regprocedure('public.rpc_wallet_reverse(uuid,bigint,text,uuid)');
   IF v_md5 IS NULL OR v_md5 NOT IN ('15a9f7ab5feb4bc1e1e75db02386cdf6',   -- 底版 20260902040000
-                                    'b57422fd706e908824c5c829937228ac') THEN -- 新版 20261222000400
+                                    '415227b208d0c1535c539c07522f63e6') THEN -- 新版 20261222000400
     RAISE EXCEPTION '前置檢查未通過，本檔沒有執行：rpc_wallet_reverse 不是預期的版本（%）',
       COALESCE(v_md5, '找不到函式');
   END IF;
@@ -48,6 +48,7 @@ DECLARE
   v_order_paid NUMERIC;
   v_order_net NUMERIC;       -- 這張訂單目前淨扣多少儲值金
   v_order_refunded NUMERIC;  -- 其中已經退掉（且沒被沖銷）的金額
+  v_order_status TEXT;
 BEGIN
   IF p_reason IS NULL OR LENGTH(TRIM(p_reason)) < 4 THEN
     RAISE EXCEPTION 'reason required (>=4 chars)';
@@ -79,7 +80,7 @@ BEGIN
   IF v_orig.type = 'spend'
      AND v_orig.source_type = 'customer_order'
      AND v_orig.source_id IS NOT NULL THEN
-    PERFORM 1 FROM customer_orders
+    SELECT status INTO v_order_status FROM customer_orders
      WHERE id = v_orig.source_id AND tenant_id = p_tenant_id FOR UPDATE;
   END IF;
 
@@ -108,6 +109,12 @@ BEGIN
        AND o.source_id   = v_orig.source_id;
 
     IF v_order_net < -v_orig.change THEN
+      -- 取消時已自動退款，而且訂單的 wallet_paid_amount 刻意保留；此時再沖銷那筆退款會讓它
+      -- 重複累加，所以已取消的訂單不提示「先沖銷退款」。
+      IF v_order_status = 'cancelled' THEN
+        RAISE EXCEPTION '這張訂單已經取消，儲值金已經退過 % 元，不用再沖銷。',
+          trim_scale(v_order_refunded);
+      END IF;
       RAISE EXCEPTION '這張訂單已經退過 % 元，不能再整筆沖銷。要全部退回，請先沖銷那筆退款，再沖銷這筆扣款。',
         trim_scale(v_order_refunded);
     END IF;
