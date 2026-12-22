@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense } from "react";
+import { useAuth } from "@/components/AuthProvider";
 import { getSupabase } from "@/lib/supabase";
 import { translateRpcError } from "@/lib/rpcError";
 import { Modal } from "@/components/Modal";
@@ -42,10 +43,24 @@ const STATUS_LABEL: Record<Status, string> = {
 
 const PAGE_SIZE = 20;
 
+/** 分店帳號判定 —— 與 DB 的 _is_branch_scoped_user() 同一套（店長／店員＋有綁店＋不含總倉）。
+ *  資料庫那邊會擋寫入；這裡只是不讓店家打開一個存不了的編輯視窗。 */
+function isBranchAccount(user: { app_metadata?: Record<string, unknown> } | null | undefined): boolean {
+  const role = user?.app_metadata?.role;
+  if (role !== "store_manager" && role !== "store_staff") return false;
+  const stores = user?.app_metadata?.stores;
+  return Array.isArray(stores) && stores.length > 0 && !stores.includes("總倉");
+}
+
 // ============================================================
 // Main page (wrapped in Suspense for useSearchParams)
 // ============================================================
 export default function ProductListPage() {
+  const { user, loading } = useAuth();
+  if (loading) return <LoadingBlock />;
+  if (isBranchAccount(user)) {
+    return <div className="p-6 text-sm text-zinc-600 dark:text-zinc-300">商品資料由總倉管理</div>;
+  }
   return (
     <Suspense fallback={<LoadingBlock />}>
       <PageContent />
