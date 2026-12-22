@@ -10,7 +10,7 @@ template 是「已套完全部舊 migration（含第一、二批）、還沒套 
 臨時庫要關掉 autovacuum（-c autovacuum=off）：既有函式有沒寫排序的整批寫入，背景整理會讓流水號
 給的先後不同，跟這支 migration 無關，但比對會出現假的差異。
 """
-import argparse, os, pathlib, queue, re, sys
+import argparse, json, os, pathlib, queue, re, sys
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -112,6 +112,19 @@ case('代客加單：加了品項，重開時順便清掉備註', "RAW UPDATE cu
 case('代客加單：直接改狀態', "RAW UPDATE customer_orders SET status='cancelled' WHERE id=8116", ORD)
 case('代客加單：直接改備註', "RAW UPDATE customer_orders SET notes='x' WHERE id=8116", ORD)
 case('代客加單：對方的互助轉入單', "RAW UPDATE customer_order_items SET qty=9 WHERE order_id=9202", ORD, who='丙店長')
+# LINE 記事本留言加單
+fin.ACTORS['記事本店長'] = ('authenticated', json.dumps({**(_c := json.loads(fin.claims('store_manager', [fin.A]))), 'app_metadata': {**_c['app_metadata'], 'perms': ['line_notes_view']}}, ensure_ascii=False))
+def noted(m, old=None): return f"SELECT count(*)=1 AND {f'min(o.id)={old}' if old else 'true'} AND bool_and(i.source='line_bot' AND i.status='pending' AND i.qty=2) FROM customer_order_items i JOIN customer_orders o ON o.id=i.order_id WHERE o.member_id={m} AND i.sku_id=915"
+for c, m, old, n in ((9601, 8120, None, '新單'), (9602, 8109, 8109, '加品項'), (9603, 8104, 8104, '加到已完成單'), (9604, 8040, None, '自己店客人')):
+    case(f'留言加單：{n}', f"SELECT rpc_line_note_apply_comment({c},true)", None, noted(m, old) + (" AND (SELECT status FROM customer_orders WHERE id=8104)='partially_completed'" if m == 8104 else ''))
+case('留言加單：新單（有記事本權限的店長）', "SELECT rpc_line_note_apply_comment(9601,true)", None, noted(8120), who='記事本店長')
+case('留言加單：指定會員', "SELECT rpc_line_note_assign_member(9605,8120)", None, noted(8120), who='記事本店長')
+NEWITEM = "order_id=8116 AND sku_id=915"
+case('留言加單：舊品項直接改來源', "RAW UPDATE customer_order_items SET source='line_bot' WHERE id=81161", ORD)
+case('留言加單：新品項改來源順便改價', item(8116) + f";UPDATE customer_order_items SET source='line_bot',unit_price=1 WHERE {NEWITEM}", ORD)
+case('留言加單：新品項改來源順便改數量', item(8116) + f";UPDATE customer_order_items SET source='line_bot',qty=9 WHERE {NEWITEM}", ORD)
+case('留言加單：新品項改來源順便改狀態', item(8116) + f";UPDATE customer_order_items SET source='line_bot',status='ready' WHERE {NEWITEM}", ORD)
+case('留言加單：新品項改成別種來源', item(8116) + f";UPDATE customer_order_items SET source='liff' WHERE {NEWITEM}", ORD)
 case('現貨配單：別家店', f"SELECT rpc_create_offset_sale(900,902,902,8116,'x','[{{\"campaign_item_id\":915,\"qty\":1}}]','測試',{OP})", IDN)
 case('內部叫貨：別家店已有內部單、加品項', f"SELECT rpc_create_store_internal_order(900,903,'[{{\"campaign_item_id\":914,\"qty\":5}}]',{OP},'x')", ORD)
 case('加單到既有單、順便把別家店的單改到自己店', f"SELECT rpc_create_customer_orders_capped(900,902,'[{{\"member_id\":8106,\"pickup_store_id\":901,\"nickname\":\"x\",\"items\":[{{\"campaign_item_id\":914,\"qty\":2}}]}}]')", ORD)
@@ -206,6 +219,8 @@ def main():
     ap.add_argument('--psql', default='psql'); ap.add_argument('--port', type=int, required=True)
     ap.add_argument('--template', required=True); ap.add_argument('--jobs', type=int, default=8)
     ap.add_argument('--keep', action='store_true')
+    ap.add_argument('--only', help='小修用：只跑名稱符合的流程、略過第三與第四段')
+    ap.add_argument('--trigger', default='', help='第五段只關名稱符合的觸發器')
     a = ap.parse_args(); pg = fin.Pg(a); sys.stdout.reconfigure(encoding='utf8')
     P, G = 'oscope_plain', 'oscope_guard'
     def fresh(d, tpl):
@@ -256,7 +271,7 @@ def main():
         finally: kq.put(k)
     kq = queue.Queue(); retried = []
     for k in range(max(1, a.jobs)): kq.put(k)
-    with ThreadPoolExecutor(max(1, a.jobs)) as ex: done = list(ex.map(flowrun, F))
+    with ThreadPoolExecutor(max(1, a.jobs)) as ex: done = list(ex.map(flowrun, [f for f in F if re.search(a.only or '', f[0])]))
     for name, steps, (rp, sp), (rg, sg) in done:
         err = [f'第{i+1}步 {who}：' + re.search(r'ERROR:\s+(.*)', x).group(1) for i, ((who, _), x) in enumerate(zip(steps, rg)) if 'ERROR:' in x]
         ep = [f'(沒裝) 第{i+1}步：' + re.search(r'ERROR:\s+(.*)', x).group(1) for i, x in enumerate(rp) if 'ERROR:' in x]
@@ -276,12 +291,12 @@ def main():
     def hqrun(who, dp, dg):
         cs = [(c[0], who, c[2], None, c[4]) for c in C]
         return who, fin.run(pg, dg, cs), fin.run(pg, dp, cs)
-    for who, x, y in par(hqrun, HQ):
+    for who, x, y in par(hqrun, [] if a.only else HQ):
         diff = [(c[0], u, v) for c, u, v in zip(C, x, y) if (fin.norm(u[0]), u[1]) != (fin.norm(v[0]), v[1])]
         report(not diff and len(x) == len(C), f'{who}：{len(C)} 案相同（其中 {sum(1 for u in x if u[0] is None)} 案成功執行）', diff[:3] or '')
     def hqflow(who):
         return who, *flowrun((who, [(who, s) for _, st in F for _, s in st]))[1:]
-    with ThreadPoolExecutor(max(1, a.jobs)) as ex: done = list(ex.map(hqflow, HQ))
+    with ThreadPoolExecutor(max(1, a.jobs)) as ex: done = list(ex.map(hqflow, [] if a.only else HQ))
     for who, steps, (rp, sp), (rg, sg) in done:
         first = next((f'第{i+1}步 {u[:200]} / {v[:200]}' for i, (u, v) in enumerate(zip(rp, rg)) if u != v), '')
         first = first or [(u, v) for u, v in zip(sp.split('\n'), sg.split('\n')) if u != v] or ''
@@ -302,7 +317,7 @@ def main():
         r = fin.run(pg, dg, C)
         pg(dg, '-c', f'ALTER TABLE {tbl} ENABLE TRIGGER {tg}')
         return tbl, tg, r
-    for tbl, tg, r in par(off, [x for x in trg.split('\n') if x.strip()]):
+    for tbl, tg, r in par(off, [x for x in trg.split('\n') if x.strip() and re.search(a.trigger, x)]):
         red = [c[0] for c, u, v in zip(C, r, g) if (fin.norm(u[0]), u[1]) != (fin.norm(v[0]), v[1])]
         report(bool(red), f'{tbl}.{tg}', f'{len(red)} 案變紅：{red[0]}' if red else '沒有案例變紅')
 

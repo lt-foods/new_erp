@@ -34,10 +34,12 @@
 --   （members.home_store_id）時，只放行 rpc_create_customer_orders 會做的「往上加」：
 --     * 新增一般單（待確認、沒有付款／折扣／運費、不是轉入單、不掛互助）；
 --     * 加品項（單價＝該團品項現價、待處理、沒有折扣／贈品）、把既有品項的數量加大；
+--     * LINE 記事本留言加單：剛新增的品項來源從 manual 標成 line_bot；
 --     * 單頭只動暱稱；已取貨完成的單被加了品項時重開（同一筆交易真的有加才算）。
 --   減量、刪除、改價、改狀態、取消、撤銷取貨照擋。店家自己的內部會員不算客人，
 --   內部叫貨、抵減單、現貨配單維持只限自己店。
---   ⚠ rpc_create_customer_orders、_reopen_order_if_completed 之後多寫欄位時，這裡要一起改。
+--   ⚠ rpc_create_customer_orders、_reopen_order_if_completed、rpc_line_note_apply_comment
+--     之後多寫欄位時，這裡要一起改。
 --
 -- ⚠ 四個延後到交易結尾才檢查的觸發器（stock_movements、stock_balances、customer_orders、
 --   transfers）：有些流程是「先動庫存／訂單，最後才寫單據」，當下看不到憑據。
@@ -681,6 +683,12 @@ BEGIN
     IF TG_OP = 'UPDATE' THEN
       IF NEW.qty > OLD.qty
          AND public._store_scope_only(to_jsonb(OLD), to_jsonb(NEW), ARRAY['qty']) THEN
+        RETURN NEW;
+      END IF;
+      -- 記事本留言加單（rpc_line_note_apply_comment）：同一筆交易剛新增的品項標成機器人來源
+      IF OLD.source = 'manual' AND NEW.source = 'line_bot'
+         AND OLD.status = 'pending' AND OLD.created_at = NOW()
+         AND public._store_scope_only(to_jsonb(OLD), to_jsonb(NEW), ARRAY['source']) THEN
         RETURN NEW;
       END IF;
     ELSIF NEW.qty > 0 AND NEW.status = 'pending'

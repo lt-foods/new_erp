@@ -84,6 +84,8 @@ flow('代客下單：整批多位、自己店與別家店混在一起', (a, f"SE
 flow('代客下單：補同商品規格進總倉團再下單', (a, "SELECT rpc_upsert_campaign_item(NULL,900,910,100,NULL,0,NULL)"),
      (a, "SELECT rpc_create_customer_orders_capped(900,902,jsonb_build_array(jsonb_build_object('member_id',8120,'pickup_store_id',902,'nickname','x','items',jsonb_build_array(jsonb_build_object('campaign_item_id',(SELECT max(id) FROM campaign_items),'qty',2)))))"),
      (a, "SELECT rpc_create_customer_orders_capped(900,902,jsonb_build_array(jsonb_build_object('member_id',8116,'pickup_store_id',902,'nickname','x','items',jsonb_build_array(jsonb_build_object('campaign_item_id',(SELECT max(id) FROM campaign_items),'qty',2)))))"))
+NOTE = lambda c: f"SELECT rpc_line_note_apply_comment({c},true)"
+flow('代客下單：LINE 留言加單，新單、加品項、加到已完成單、自己店客人', (a, NOTE(9601)), (a, NOTE(9602)), (a, NOTE(9603)), (a, NOTE(9604)), (a, cap(8120, 902, 915, 1)))
 flow('取消訂單、復原、確認', (a, cancel(8016)), (a, f"SELECT rpc_restore_cancelled_order(8016,{OP},'測試原因')"))
 flow('減抵、撤銷取貨、取消訂單', (a, f"SELECT rpc_create_inventory_deduction(901,900,911,'{{\"80291\":2}}'::jsonb,'測試',{OP})"), (a, undo(8029)), (a, cancel(8029)))
 flow('轉出店退回對方已開減抵的單、減抵自動釋放', (a, ret(dest(8033))))

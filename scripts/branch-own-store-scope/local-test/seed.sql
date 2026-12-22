@@ -93,3 +93,16 @@ DELETE FROM hq_return_batches WHERE source_transfer_item_id=8581;
 UPDATE stock_balances SET reserved=0 WHERE location_id=900 AND sku_id=913;
 -- 丙店已有內部叫貨單
 SELECT rpc_create_store_internal_order(900,903,'[{"campaign_item_id":916,"qty":1}]'::jsonb,:OP,'x');
+-- LINE 記事本：甲店社群的一則貼文；96x1 新單、2 加品項、3 加到已完成單、4 自己店客人、5 還沒對到會員
+-- 留言加單會自己挑頻道：既有單要在同一個頻道，才會加進那一張
+UPDATE customer_orders SET channel_id=_line_note_pick_channel(:T,902) WHERE id IN (8104,8109);
+SELECT rpc_record_pickup(8104,ARRAY[81041,81042]::bigint[],:OP);
+INSERT INTO line_note_accounts(id,tenant_id,label) OVERRIDING SYSTEM VALUE VALUES (9600,:T,'測試帳號');
+INSERT INTO line_note_communities(id,tenant_id,account_id,home_id,store_id) OVERRIDING SYSTEM VALUE VALUES (9600,:T,9600,'h9600',901);
+INSERT INTO line_note_posts(id,tenant_id,community_id,campaign_id,status) OVERRIDING SYSTEM VALUE VALUES (9600,:T,9600,900,'posted');
+INSERT INTO line_note_comments(id,tenant_id,post_id,line_comment_id,commenter_id,commenter_name,text,parsed,status) OVERRIDING SYSTEM VALUE
+SELECT v.id,:T,9600,'c'||v.id,'u'||v.id,'留言者'||v.id,'+2',
+       jsonb_build_array(jsonb_build_object('code',(SELECT code FROM _line_note_item_codes(900) WHERE sku_id=915),'qty',2)),'error'
+  FROM generate_series(9601,9605) v(id);
+SELECT _line_note_remember_commenter(:T,'u'||c,'留言者'||c,m,'manual')
+  FROM (VALUES (9601,8120),(9602,8109),(9603,8104),(9604,8040)) v(c,m);
