@@ -25,9 +25,19 @@
 -- | transfer_items            | 收貨地＝自己店 | 同交易剛建立的調撥；自己店開的草稿        |
 -- | customer_orders、_items   | 可     | 自己店轉出去的那張；自己店轉入單取消時還原來源單；|
 -- |                           |        | 認領貼文；會員搬店；合併會員；自己店開的團；收貨  |
--- |                           |        | 推進掛在這張調撥上的單；儲值金付款／沖銷的回寫    |
+-- |                           |        | 推進掛在這張調撥上的單；儲值金付款／沖銷的回寫；  |
+-- |                           |        | 代客下單（只能新增，見下）                        |
 -- | mutual_aid_board          | 可     | 認領／提供時扣數量、取消／退回時加回數量          |
 -- | inventory_deduction_notes | 可     | 訂單取消時自動釋放                                |
+--
+-- 代客下單：店家之間會互相幫對方的客人下單。單子的取貨店＝會員現在的取貨店
+--   （members.home_store_id）時，只放行 rpc_create_customer_orders 會做的「往上加」：
+--     * 新增一般單（待確認、沒有付款／折扣／運費、不是轉入單、不掛互助）；
+--     * 加品項（單價＝該團品項現價、待處理、沒有折扣／贈品）、把既有品項的數量加大；
+--     * 單頭只動暱稱；已取貨完成的單被加了品項時重開（同一筆交易真的有加才算）。
+--   減量、刪除、改價、改狀態、取消、撤銷取貨照擋。店家自己的內部會員不算客人，
+--   內部叫貨、抵減單、現貨配單維持只限自己店。
+--   ⚠ rpc_create_customer_orders、_reopen_order_if_completed 之後多寫欄位時，這裡要一起改。
 --
 -- ⚠ 四個延後到交易結尾才檢查的觸發器（stock_movements、stock_balances、customer_orders、
 --   transfers）：有些流程是「先動庫存／訂單，最後才寫單據」，當下看不到憑據。
@@ -123,9 +133,25 @@ AS $$
        AND g.owner_store_id = ANY (public._jwt_store_ids()));
 $$;
 
+-- 代客下單可以加的單：一般單、還有效，而且取貨店就是這位客人現在的取貨店
+CREATE OR REPLACE FUNCTION public._store_scope_proxy_order(p_order customer_orders)
+RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT p_order.order_kind = 'normal'
+     AND p_order.status NOT IN ('cancelled', 'expired', 'transferred_out')
+     AND p_order.transferred_from_order_id IS NULL
+     AND p_order.aid_board_id IS NULL
+     AND EXISTS (SELECT 1 FROM members m
+                  WHERE m.id = p_order.member_id AND m.tenant_id = p_order.tenant_id
+                    AND m.home_store_id = p_order.pickup_store_id
+                    AND m.member_type <> 'store_internal');
+$$;
 REVOKE ALL ON FUNCTION public._store_scope_only(JSONB, JSONB, TEXT[]) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public._store_scope_from_mine(BIGINT, BIGINT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public._store_scope_my_campaign(BIGINT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public._store_scope_proxy_order(customer_orders) FROM PUBLIC, anon, authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 1. 庫存異動（延後檢查；只有動到不是自己店的地點才會進來）
@@ -424,8 +450,21 @@ BEGIN
        OR NEW.order_kind = 'restock' THEN   -- 認領手動貼文的載體單：交易結尾再查
       RETURN NEW;
     END IF;
+    -- 代客下單：開到客人自己的取貨店，而且是還沒處理、沒有金額的新單
+    IF public._store_scope_proxy_order(NEW)
+       AND NEW.status = 'pending' AND NEW.notes IS NULL
+       AND NEW.transferred_to_order_id IS NULL
+       AND NOT NEW.is_air_transfer
+       AND NEW.payment_status = 'unpaid' AND NEW.payment_method IS NULL
+       AND NEW.wallet_paid_amount = 0 AND NEW.remit_amount = 0 AND NEW.remit_at IS NULL
+       AND NEW.discount_amount = 0 AND NEW.discount_percent = 0 AND NEW.shipping_fee = 0
+       AND COALESCE(NEW.paid_at, NEW.confirmed_at, NEW.shipping_at, NEW.ready_at,
+                    NEW.completed_at, NEW.cancelled_at) IS NULL THEN
+      RETURN NEW;
+    END IF;
     SELECT name INTO v_name FROM stores WHERE id = NEW.pickup_store_id;
-    RAISE EXCEPTION '取貨店是「%」，分店帳號只能新增自己店取貨的訂單', COALESCE(v_name, '未設定');
+    RAISE EXCEPTION '取貨店是「%」，分店帳號只能新增自己店取貨的訂單；幫別家店的客人下單，取貨店要跟會員資料的取貨店相同',
+      COALESCE(v_name, '未設定');
   END IF;
 
   v_row := OLD;
@@ -449,7 +488,26 @@ BEGIN
       IF public._store_scope_only(v_o, v_n, ARRAY['pickup_store_id', 'notes']) THEN
         RETURN NEW;
       END IF;
+      IF OLD.pickup_store_id = ANY (v_my) THEN
+        RAISE EXCEPTION '訂單 % 不能直接改到別家店取貨；客人換店請用會員資料的「改取貨店」', OLD.order_no;
+      END IF;
     ELSIF public._store_scope_only(v_o, v_n, ARRAY['member_id']) THEN
+      RETURN NEW;
+
+    -- 代客加單：單頭只動暱稱
+    ELSIF public._store_scope_only(v_o, v_n, ARRAY['nickname_snapshot'])
+          AND public._store_scope_proxy_order(OLD) THEN
+      RETURN NEW;
+
+    -- 代客加單加到已取貨完成的單：重開（_reopen_order_if_completed），同一筆交易真的有加才算
+    ELSIF public._store_scope_only(v_o, v_n, ARRAY['status', 'completed_at', 'notes'])
+          AND OLD.status = 'completed'
+          AND NEW.status IN ('partially_completed', 'ready', 'shipping')
+          AND NEW.completed_at IS NULL
+          AND starts_with(NEW.notes, COALESCE(OLD.notes, ''))
+          AND public._store_scope_proxy_order(OLD)
+          AND EXISTS (SELECT 1 FROM customer_order_items i
+                       WHERE i.order_id = OLD.id AND i.updated_at = NOW()) THEN
       RETURN NEW;
 
     -- 自己店轉出去的那張：確認、出貨、取消／退回
@@ -516,7 +574,7 @@ BEGIN
 END;
 $$;
 
--- 延後：認領的載體單、會員搬店、會員合併
+-- 延後：認領的載體單（代客下單同條件放行）、會員搬店、會員合併
 CREATE OR REPLACE FUNCTION public._store_scope_order_late()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
@@ -528,6 +586,9 @@ BEGIN
   END IF;
 
   IF TG_OP = 'INSERT' THEN
+    IF public._store_scope_proxy_order(NEW) THEN   -- 代客下單（其餘欄位新增當下已檢查）
+      RETURN NULL;
+    END IF;
     -- 載體單：整張已經轉給我的店，而且是認領那家店的手動貼文
     IF EXISTS (
       SELECT 1 FROM customer_orders o
@@ -589,7 +650,8 @@ BEGIN
    WHERE id = CASE WHEN TG_OP = 'DELETE' THEN OLD.order_id ELSE NEW.order_id END;
   IF v_o.id IS NULL                                -- 整張刪除時連帶刪品項
      OR v_o.pickup_store_id = ANY (v_my)
-     OR v_o.created_at = NOW()                     -- 同一筆交易剛建的單（單頭已把關）
+     OR (v_o.created_at = NOW()                    -- 同一筆交易剛建的轉入單、載體單（單頭已把關）
+         AND (v_o.transferred_from_order_id IS NOT NULL OR v_o.order_kind = 'restock'))
      OR public._store_scope_my_campaign(v_o.campaign_id) THEN
     RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
   END IF;
@@ -610,6 +672,27 @@ BEGIN
             AND d.pickup_store_id = ANY (v_my) AND d.created_at = NOW()
             AND b.sku_id = NEW.sku_id
             AND OLD.qty - CASE WHEN NEW.status = 'cancelled' THEN 0 ELSE NEW.qty END <= b.qty_remaining) THEN
+      RETURN NEW;
+    END IF;
+  END IF;
+
+  -- 代客下單：加品項（單價＝該團品項現價）、把數量加大
+  IF TG_OP <> 'DELETE' AND public._store_scope_proxy_order(v_o) THEN
+    IF TG_OP = 'UPDATE' THEN
+      IF NEW.qty > OLD.qty
+         AND public._store_scope_only(to_jsonb(OLD), to_jsonb(NEW), ARRAY['qty']) THEN
+        RETURN NEW;
+      END IF;
+    ELSIF NEW.qty > 0 AND NEW.status = 'pending'
+          AND NEW.discount_amount = 0 AND NEW.discount_percent = 0
+          AND NOT NEW.is_gift
+          AND NEW.backorder_at IS NULL AND NEW.stockout_at IS NULL
+          AND NEW.reserved_movement_id IS NULL AND NEW.pickup_movement_id IS NULL
+          AND EXISTS (SELECT 1 FROM campaign_items ci
+                       WHERE ci.id = NEW.campaign_item_id
+                         AND ci.campaign_id = v_o.campaign_id
+                         AND ci.sku_id = NEW.sku_id
+                         AND ci.unit_price = NEW.unit_price) THEN
       RETURN NEW;
     END IF;
   END IF;

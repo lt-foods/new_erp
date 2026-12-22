@@ -18,8 +18,8 @@ SELECT w.tbl || '.' || w.tg AS "項目",
   FROM want w
   LEFT JOIN pg_trigger t ON t.tgname = w.tg AND t.tgrelid = to_regclass('public.' || w.tbl)
 UNION ALL
-SELECT '內部函式 13 支、外部不能直接叫',
-       CASE WHEN count(*) = 13
+SELECT '內部函式 14 支、外部不能直接叫',
+       CASE WHEN count(*) = 14
              AND NOT bool_or(has_function_privilege('authenticated', p.oid, 'EXECUTE'))
              AND NOT bool_or(has_function_privilege('anon', p.oid, 'EXECUTE'))
             THEN '通過' ELSE '不對' END

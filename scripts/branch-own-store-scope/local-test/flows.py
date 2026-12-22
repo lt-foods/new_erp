@@ -76,6 +76,14 @@ flow('新增訂單、加單、改量價備註折扣、贈品、刪品項', (a, f
      (a, f"SELECT rpc_update_order_notes({LO},'備註',{OP},'測試原因')"),
      (a, f"SELECT rpc_mark_order_item_gift(8039,80393,true,{OP},'測試原因')"),
      (a, f"SELECT rpc_delete_order_item(order_id,id,{OP},'測試原因') FROM customer_order_items WHERE sku_id=915 AND order_id={LO}"))
+def cap(m, s, ci, q, nick='代客'): return f"SELECT rpc_create_customer_orders_capped(900,{s},'[{{\"member_id\":{m},\"pickup_store_id\":{s},\"nickname\":\"{nick}\",\"items\":[{{\"campaign_item_id\":{ci},\"qty\":{q}}}]}}]')"
+flow('代客下單：新單、加品項、加數量、對方改量、取消', (a, cap(8120, 902, 914, 2)), (a, cap(8120, 902, 915, 1)), (a, cap(8120, 902, 914, 3)),
+     (b, f"SELECT rpc_update_order_item_qty(order_id,id,1,{OP},'測試原因') FROM customer_order_items WHERE sku_id=914 AND order_id={LO}"), (b, cancel(LO)))
+flow('代客加單：已取貨完成的單重開、對方再取貨', (a, cap(8114, 902, 912, 1)), (a, cap(8114, 902, 915, 1)), (b, f'SELECT rpc_undo_pickup(8114,{OP},\'測試原因\')'))
+flow('代客下單：整批多位、自己店與別家店混在一起', (a, f"SELECT rpc_create_customer_orders_capped(900,901,'[{{\"member_id\":8040,\"pickup_store_id\":901,\"nickname\":\"x\",\"items\":[{{\"campaign_item_id\":914,\"qty\":2}}]}},{{\"member_id\":8120,\"pickup_store_id\":902,\"nickname\":\"y\",\"items\":[{{\"campaign_item_id\":914,\"qty\":1}},{{\"campaign_item_id\":915,\"qty\":1}}]}},{{\"member_id\":8205,\"pickup_store_id\":903,\"nickname\":\"z\",\"items\":[{{\"campaign_item_id\":914,\"qty\":1}}]}}]')"))
+flow('代客下單：補同商品規格進總倉團再下單', (a, "SELECT rpc_upsert_campaign_item(NULL,900,910,100,NULL,0,NULL)"),
+     (a, "SELECT rpc_create_customer_orders_capped(900,902,jsonb_build_array(jsonb_build_object('member_id',8120,'pickup_store_id',902,'nickname','x','items',jsonb_build_array(jsonb_build_object('campaign_item_id',(SELECT max(id) FROM campaign_items),'qty',2)))))"),
+     (a, "SELECT rpc_create_customer_orders_capped(900,902,jsonb_build_array(jsonb_build_object('member_id',8116,'pickup_store_id',902,'nickname','x','items',jsonb_build_array(jsonb_build_object('campaign_item_id',(SELECT max(id) FROM campaign_items),'qty',2)))))"))
 flow('取消訂單、復原、確認', (a, cancel(8016)), (a, f"SELECT rpc_restore_cancelled_order(8016,{OP},'測試原因')"))
 flow('減抵、撤銷取貨、取消訂單', (a, f"SELECT rpc_create_inventory_deduction(901,900,911,'{{\"80291\":2}}'::jsonb,'測試',{OP})"), (a, undo(8029)), (a, cancel(8029)))
 flow('轉出店退回對方已開減抵的單、減抵自動釋放', (a, ret(dest(8033))))

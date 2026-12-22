@@ -28,6 +28,7 @@ DROP FUNCTION IF EXISTS
   public._store_scope_only(JSONB, JSONB, TEXT[]),
   public._store_scope_from_mine(BIGINT, BIGINT),
   public._store_scope_my_campaign(BIGINT),
+  public._store_scope_proxy_order(customer_orders),
   public._store_scope_other_location(BIGINT),
   public._store_scope_other_store(BIGINT);
 COMMIT;

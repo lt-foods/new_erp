@@ -77,7 +77,43 @@ case('新增庫存：別家店', f"SELECT rpc_add_stock_by_product(902,916,5,'�
 def new(m, s): return f"SELECT rpc_create_customer_orders_capped(900,{s},'[{{\"member_id\":{m},\"pickup_store_id\":{s},\"nickname\":\"x\",\"items\":[{{\"campaign_item_id\":914,\"qty\":2}}]}}]')"
 case('新增訂單：自己店取貨', new(8040, 901))
 case('新增訂單：自己店取貨、別家店會員', new(8120, 901))
-case('新增訂單：別家店取貨', new(8120, 902), '只能新增自己店取貨的訂單')
+NEWORD = '只能新增自己店取貨的訂單'
+# 代客下單：取貨店＝客人現在的取貨店，只能往上加
+def prox(rows): return "SELECT rpc_create_customer_orders_capped(900,902,'[" + ','.join(f'{{"member_id":{m},"pickup_store_id":{s},"nickname":"代客","items":[{{"campaign_item_id":{ci},"qty":{q}}}]}}' for m, s, ci, q in rows) + "]')"
+def ordr(cols='', vals='', m=8120, s=902): return f"RAW INSERT INTO customer_orders(tenant_id,order_no,campaign_id,channel_id,member_id,pickup_store_id{cols}) VALUES ({T},'X',900,902,{m},{s}{vals})"
+def item(o, price=100, cols='', vals='', ci=915, sku=915): return f"RAW INSERT INTO customer_order_items(tenant_id,order_id,campaign_item_id,sku_id,qty,unit_price{cols}) VALUES ({T},{o},{ci},{sku},1,{price}{vals})"
+case('代客下單：開到客人的取貨店', prox([(8120, 902, 914, 2)]), None, "SELECT (SELECT status||pickup_store_id FROM customer_orders WHERE member_id=8120)='pending902'")
+case('代客下單：開到客人的取貨店（店員）', prox([(8120, 902, 914, 2)]), who='甲店員')
+case('代客下單：開到第三家店', prox([(8120, 903, 914, 2)]), NEWORD)
+case('代客下單：自己店客人開到別家店', new(8040, 902), NEWORD)
+case('代客下單：整批夾自己店與別家店', prox([(8040, 901, 914, 1), (8120, 902, 914, 2), (8116, 902, 911, 1)]), None, "SELECT count(*)=2 FROM customer_orders WHERE member_id IN (8040,8120)")
+case('代客下單：整批裡有一位取貨店不對，整批不送', prox([(8120, 902, 914, 2), (8040, 902, 914, 1)]), NEWORD)
+case('代客加單：加品項', prox([(8116, 902, 915, 1)]), None, "SELECT unit_price=100 AND qty=1 FROM customer_order_items WHERE order_id=8116 AND sku_id=915")
+case('代客加單：加數量', prox([(8116, 902, 911, 3)]), None, "SELECT qty=7 FROM customer_order_items WHERE id=81161")
+case('代客加單：重開已完成的單', prox([(8114, 902, 915, 1)]), None, "SELECT status='partially_completed' AND completed_at IS NULL FROM customer_orders WHERE id=8114")
+case('代客加單：把客人的單改到第三家店', prox([(8116, 903, 915, 1)]), ORD)
+case('代客加單：自己店客人的既有單改到別家店', prox([(8016, 902, 915, 1)]).replace('900,902', '900,901'), '不能直接改到別家店取貨')
+for n, c, v in (('已確認', ',status', ",'confirmed'"), ('已完成', ',status', ",'completed'"), ('可取貨', ',status', ",'ready'"), ('帶儲值金已付', ',wallet_paid_amount', ',50'),
+                ('已付款', ',payment_status', ",'paid'"), ('帶付款時間', ',paid_at', ',now()'), ('帶折扣', ',discount_amount', ',10'), ('帶完成時間', ',completed_at', ',now()'),
+                ('抵減單', ',order_kind', ",'offset'"), ('帶備註', ',notes', ",'x'"), ('掛互助貼文', ',aid_board_id', f',{BOARD(902)}')):
+    case(f'代客下單：直接新增、{n}', ordr(c, v), NEWORD)
+case('代客下單：直接新增、一般單', ordr())
+case('代客加單：直接加品項、價錢跟團不同', item(8116, 90), ORD)
+case('代客加單：直接加品項、已取貨', item(8116, 100, ',status', ",'picked_up'"), ORD)
+case('代客加單：直接加品項、標成贈品', item(8116, 100, ',is_gift', ',true'), ORD)
+case('代客加單：直接加品項、帶折扣', item(8116, 100, ',discount_amount', ',10'), ORD)
+case('代客加單：直接加品項、商品跟團品項對不上', item(8116, 100, sku=914), ORD)
+case('代客下單：新單直接加別的價錢', ordr() + ';' + item('currval(\'customer_orders_id_seq\')', 1)[4:], ORD)
+case('代客加單：減量', "RAW UPDATE customer_order_items SET qty=1 WHERE id=81161", ORD)
+case('代客加單：加量順便改價', "RAW UPDATE customer_order_items SET qty=9,unit_price=1 WHERE id=81161", ORD)
+case('代客加單：加量順便改狀態', "RAW UPDATE customer_order_items SET qty=9,status='cancelled' WHERE id=81161", ORD)
+case('代客加單：沒加東西就重開已完成的單', "RAW UPDATE customer_orders SET status='partially_completed',completed_at=NULL WHERE id=8114", ORD)
+case('代客加單：加了品項，重開時順便清掉備註', "RAW UPDATE customer_orders SET notes='舊備註' WHERE false;" + item(8114)[4:] + "; UPDATE customer_orders SET status='partially_completed',completed_at=NULL,notes=NULL WHERE id=8114", ORD)
+case('代客加單：直接改狀態', "RAW UPDATE customer_orders SET status='cancelled' WHERE id=8116", ORD)
+case('代客加單：直接改備註', "RAW UPDATE customer_orders SET notes='x' WHERE id=8116", ORD)
+case('代客加單：對方的互助轉入單', "RAW UPDATE customer_order_items SET qty=9 WHERE order_id=9202", ORD, who='丙店長')
+case('現貨配單：別家店', f"SELECT rpc_create_offset_sale(900,902,902,8116,'x','[{{\"campaign_item_id\":915,\"qty\":1}}]','測試',{OP})", IDN)
+case('內部叫貨：別家店已有內部單、加品項', f"SELECT rpc_create_store_internal_order(900,903,'[{{\"campaign_item_id\":914,\"qty\":5}}]',{OP},'x')", ORD)
 case('加單到既有單、順便把別家店的單改到自己店', f"SELECT rpc_create_customer_orders_capped(900,902,'[{{\"member_id\":8106,\"pickup_store_id\":901,\"nickname\":\"x\",\"items\":[{{\"campaign_item_id\":914,\"qty\":2}}]}}]')", ORD)
 E = lambda s: "SELECT " + s.replace('OP', OP)
 for o, exp, n in ((8016, None, '自己店'), (8116, ORD, '別家店')):
@@ -85,7 +121,7 @@ for o, exp, n in ((8016, None, '自己店'), (8116, ORD, '別家店')):
     case(f'改品項價錢：{n}', f"RAW UPDATE customer_order_items SET unit_price=90 WHERE id={o}1", exp)
     case(f'改品項數量：{n}', f"RAW UPDATE customer_order_items SET qty=3 WHERE id={o}1", exp)
     case(f'刪品項：{n}', f"RAW DELETE FROM customer_order_items WHERE id={o}1", exp)
-    case(f'加品項：{n}', f"RAW INSERT INTO customer_order_items(tenant_id,order_id,campaign_item_id,sku_id,qty,unit_price) VALUES ({T},{o},915,915,1,100)", exp)
+    case(f'加品項：{n}', f"RAW INSERT INTO customer_order_items(tenant_id,order_id,campaign_item_id,sku_id,qty,unit_price) VALUES ({T},{o},915,915,1,99)", exp)
     case(f'改備註：{n}', E(f"rpc_update_order_notes({o},'x',OP,'測試原因')"), exp and '')
     case(f'取消訂單：{n}', cancel(o), exp)
     case(f'刪訂單：{n}', f"RAW DELETE FROM customer_orders WHERE id={o}", exp)
@@ -210,9 +246,15 @@ def main():
         name, steps = f; k = kq.get(); fp, fg = f'oscope_fp_{k}', f'oscope_fg_{k}'
         try:
             fresh(fp, P0); fresh(fg, G0)
-            return name, steps, commit_run(pg, fp, steps), commit_run(pg, fg, steps)
+            rp, rg = commit_run(pg, fp, steps), commit_run(pg, fg, steps)
+            # 既有函式有沒寫排序的整批寫入，流水號先後偶爾不同（沒裝也會）：不同時重跑「沒裝」的那邊，
+            # 裝了的結果必須跟其中一次「沒裝」的完全相同才算過
+            for _ in range(20):
+                if rp == rg: break
+                retried.append(name); fresh(fp, P0); rp = commit_run(pg, fp, steps)
+            return name, steps, rp, rg
         finally: kq.put(k)
-    kq = queue.Queue()
+    kq = queue.Queue(); retried = []
     for k in range(max(1, a.jobs)): kq.put(k)
     with ThreadPoolExecutor(max(1, a.jobs)) as ex: done = list(ex.map(flowrun, F))
     for name, steps, (rp, sp), (rg, sg) in done:
@@ -245,6 +287,7 @@ def main():
         first = first or [(u, v) for u, v in zip(sp.split('\n'), sg.split('\n')) if u != v] or ''
         report(rp == rg and sp == sg, f'{who}：全部流程 {len(steps)} 步逐步相同、整個資料庫相同（成功 {sum("ERROR:" not in x for x in rg)} 步）', first)
 
+    if retried: print('  （沒裝的那邊重跑過：' + '、'.join(f'{x} {retried.count(x)} 次' for x in sorted(set(retried))) + '）')
     print('== 四、第二批的案例在三批並存時 ==')
     x, y = fin.run(pg, G, fin.C), fin.run(pg, P, fin.C)
     diff = [(c[0], u[0], v[0]) for c, u, v in zip(fin.C, x, y) if (fin.norm(u[0]), u[1]) != (fin.norm(v[0]), v[1])]

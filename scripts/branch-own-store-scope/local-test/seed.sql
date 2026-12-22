@@ -91,3 +91,5 @@ SELECT rpc_receive_transfer(8581,'[{"transfer_item_id":8581,"qty_received":8}]':
 SELECT rpc_resolve_transfer_item_shortage(8581,'restock_hq','x',:OP);
 DELETE FROM hq_return_batches WHERE source_transfer_item_id=8581;
 UPDATE stock_balances SET reserved=0 WHERE location_id=900 AND sku_id=913;
+-- 丙店已有內部叫貨單
+SELECT rpc_create_store_internal_order(900,903,'[{"campaign_item_id":916,"qty":1}]'::jsonb,:OP,'x');
