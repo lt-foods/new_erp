@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { parseVideoEmbed, safeHttpsUrl, type VideoEmbed } from "@/lib/videoEmbed";
+import { logClientError } from "@/lib/clientLog";
 
 /**
  * 商品介紹影片：浮動小視窗（蝦皮那種）＋點開後的大視窗。
@@ -19,6 +20,10 @@ import { parseVideoEmbed, safeHttpsUrl, type VideoEmbed } from "@/lib/videoEmbed
  * 各家在小視窗裡的樣子不一樣（對方播放器給什麼算什麼）：
  *   影片檔（.mp4 …）／YouTube：靜音自動循環播放。TikTok：自動播放，靜音靠 postMessage（盡力而為）。
  *   Facebook：外掛的靜音自動播放。Instagram：不支援自動播放，小視窗裡是一張靜止的貼文預覽。
+ *
+ * 影片檔載入失敗（例：LINE 記事本的 obs.line-scdn.net/r/opennote/… 2026-12 起從外面抓一律 401）：
+ *   整個收起來（小視窗、按鈕都不畫），不要讓客人看到一塊黑框；並記一筆 video_intro_load_failed，
+ *   後台才查得到哪些商品的影片掛了。iframe 類的拿不到對方的錯誤，維持原樣。
  */
 
 // 小視窗的實際尺寸；iframe 用 3 倍大小去算版面再縮回來（對方的播放器在 100px 寬下會排版壞掉）
@@ -43,7 +48,7 @@ function PlayIcon({ className }: { className: string }) {
 }
 
 /** 小視窗裡的播放器（靜音預覽）。永遠被上層的透明板子蓋住，不會直接被點到。 */
-function MiniPlayer({ embed, size }: { embed: VideoEmbed; size: { w: number; h: number } }) {
+function MiniPlayer({ embed, size, onFail }: { embed: VideoEmbed; size: { w: number; h: number }; onFail: () => void }) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
 
   // TikTok 的播放器沒有「靜音」的網址參數，要等它說 ready 再用 postMessage 叫它靜音並開始播
@@ -71,6 +76,7 @@ function MiniPlayer({ embed, size }: { embed: VideoEmbed; size: { w: number; h: 
         loop
         playsInline
         preload="metadata"
+        onError={onFail}
         className="h-full w-full object-cover"
       />
     );
@@ -110,6 +116,14 @@ export default function VideoIntro({ url, campaignId }: { url: string | null; ca
   const [dismissed, setDismissed] = useState(false);   // 小視窗被 ✕ 關掉
   const [open, setOpen] = useState(false);             // 大視窗
   const [dragging, setDragging] = useState(false);
+  const [broken, setBroken] = useState(false);         // 影片檔載不到 → 整個收起來
+  const onFail = useCallback(() => {
+    setBroken((was) => {
+      if (!was) logClientError("video_intro_load_failed", "商品影片載入失敗", { campaignId, url: link }, "warn");
+      return true;
+    });
+    setOpen(false);
+  }, [campaignId, link]);
   // 起始位置：右下角、底部下單列的上面。呼叫端用 key（商品＋影片連結）讓這個元件在換商品時整個重來，
   // 所以這裡只要算一次；伺服器端沒有 window → null（那時也還沒有影片連結，不會畫小視窗）。
   const [pos, setPos] = useState<{ x: number; y: number } | null>(() =>
@@ -131,7 +145,7 @@ export default function VideoIntro({ url, campaignId }: { url: string | null; ca
     return () => { document.body.style.overflow = prev; };
   }, [open]);
 
-  if (!link) return null;
+  if (!link || broken) return null;
 
   const pill = "absolute bottom-3 right-3 z-10 flex items-center gap-1.5 rounded-2xl bg-black/70 py-1.5 pl-1.5 pr-3 text-[14px] font-semibold text-white shadow-lg backdrop-blur active:scale-95";
   const pillIcon = (
@@ -205,7 +219,7 @@ export default function VideoIntro({ url, campaignId }: { url: string | null; ca
             }}
           >
             <div className="h-full w-full overflow-hidden rounded-[10px] bg-black shadow-[0_6px_20px_rgba(0,0,0,0.35)] ring-2 ring-white/90">
-              <MiniPlayer key={`${campaignId}-${embed.previewUrl}`} embed={embed} size={size} />
+              <MiniPlayer key={`${campaignId}-${embed.previewUrl}`} embed={embed} size={size} onFail={onFail} />
             </div>
             {/* 透明板子：接住拖動與點擊（iframe 會把手指動作吃掉） */}
             <div
@@ -263,7 +277,7 @@ export default function VideoIntro({ url, campaignId }: { url: string | null; ca
                 : { width: "min(92vw, 720px)", aspectRatio: "16 / 9" }}
             >
               {embed.kind === "file" ? (
-                <video src={embed.embedUrl} controls autoPlay playsInline className="h-full w-full bg-black object-contain" />
+                <video src={embed.embedUrl} controls autoPlay playsInline onError={onFail} className="h-full w-full bg-black object-contain" />
               ) : (
                 <iframe
                   key={`${campaignId}-${embed.embedUrl}`}
